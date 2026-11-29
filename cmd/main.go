@@ -390,7 +390,7 @@ func performHandshake(token string) (Config, error) {
 
 func newAPIClient(timeout time.Duration) *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	return &http.Client{Timeout: timeout, Transport: tr}
 }
 
