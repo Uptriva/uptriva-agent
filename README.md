@@ -6,7 +6,7 @@ Open source monitoring agent for Uptriva. Collects system metrics (CPU, RAM, Dis
 
 - System metrics collection (CPU, RAM, Disk, Network)
 - Local config storage (mode 0600, contains your agent token)
-- TLS 1.2+ secure communication
+- TLS 1.3 required for API and update channel communication
 - HMAC signature verification
 - Self-updating support
 - Cross-platform (Linux, macOS, Windows)
