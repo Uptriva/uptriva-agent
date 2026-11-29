@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -223,12 +222,7 @@ func sendAgentEvents(cfg Config, events []agentEventItem) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-Token", cfg.Token)
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
-	}
+	client := newAPIClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf("[agent] failed to send events: %v\n", err)

@@ -331,14 +331,7 @@ func performHandshake(token string) (Config, error) {
 
 	signature := signPayload(b, token)
 
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
-		},
-	}
+	client := newAPIClient(10 * time.Second)
 
 	var lastErr error
 	var res struct {
@@ -395,8 +388,14 @@ func performHandshake(token string) (Config, error) {
 	}, nil
 }
 
+func newAPIClient(timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
 func probeAPIBase(base string) bool {
-	client := &http.Client{Timeout: 4 * time.Second}
+	client := newAPIClient(4 * time.Second)
 	resp, err := client.Get(base + "/health")
 	if err != nil {
 		return false
@@ -500,7 +499,7 @@ func githubReleaseRepo() string {
 }
 
 func githubAPIGet(url string) (*http.Response, error) {
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := newAPIClient(15 * time.Second)
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -562,7 +561,7 @@ func fetchManifestFromGitHub(betaChannel bool) (*AgentManifest, error) {
 		return nil, fmt.Errorf("release %s has no manifest.json asset", release.TagName)
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := newAPIClient(15 * time.Second)
 	resp, err := client.Get(manifestURL)
 	if err != nil {
 		return nil, err
@@ -582,7 +581,7 @@ func fetchManifestFromGitHub(betaChannel bool) (*AgentManifest, error) {
 }
 
 func downloadFile(assetURL string) (*http.Response, error) {
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := newAPIClient(120 * time.Second)
 	if !strings.HasPrefix(assetURL, "https://") {
 		return nil, fmt.Errorf("asset URL must be https://, refusing: %s", assetURL)
 	}
@@ -1232,15 +1231,7 @@ func main() {
 				}
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("X-Agent-Token", config.Token)
-				client := &http.Client{
-					Timeout: 5 * time.Second,
-					Transport: &http.Transport{
-						TLSClientConfig: &tls.Config{
-							MinVersion: tls.VersionTLS12,
-						},
-					},
-				}
-				return client.Do(req)
+				return newAPIClient(5 * time.Second).Do(req)
 			}
 			resp, err := sendMetrics()
 			if err != nil {

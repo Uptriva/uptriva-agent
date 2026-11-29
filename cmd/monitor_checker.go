@@ -190,7 +190,7 @@ func fetchAssignedMonitors(apiURL, token string) ([]AssignedMonitor, error) {
 	}
 	req.Header.Set("X-Agent-Token", token)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newAPIClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1367,7 +1367,7 @@ func submitMonitorResult(apiURL, monitorID, token string, result MonitorCheckRes
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-Token", token)
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := newAPIClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

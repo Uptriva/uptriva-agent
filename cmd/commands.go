@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,12 +87,7 @@ func markCommandExecuted(id string) {
 }
 
 func agentHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
-	}
+	return newAPIClient(15 * time.Second)
 }
 
 func pollAgentCommands(apiURL, token string, cfg *Config) {

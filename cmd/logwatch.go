@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -155,12 +154,7 @@ func fetchLogWatchRules(apiURL, token string) ([]logWatchRule, error) {
 		return nil, err
 	}
 	req.Header.Set("X-Agent-Token", token)
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		},
-	}
+	client := newAPIClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
