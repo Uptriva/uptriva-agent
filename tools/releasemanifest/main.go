@@ -194,7 +194,7 @@ func main() {
 		manifest.Signature = hex.EncodeToString(ed25519.Sign(key, manifestSigningPayload(&manifest)))
 	}
 
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
+	manifestJSON, err := json.Marshal(manifest)
 	if err != nil {
 		log.Fatal(err)
 	}

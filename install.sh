@@ -180,8 +180,32 @@ if [ -z "$SIG_HEX" ]; then
     exit 1
   fi
 else
-  PAYLOAD=$(printf '%s' "$MANIFEST" | tr -d ' \t\n' \
-    | sed 's/,"key_id":"[0-9a-fA-F]*"//; s/,"signature":"[0-9a-fA-F]*"//')
+  PAYLOAD=""
+  if command -v python3 >/dev/null 2>&1; then
+    PAYLOAD=$(printf '%s' "$MANIFEST" | python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+d.pop("key_id", None)
+d.pop("signature", None)
+sys.stdout.write(json.dumps(d, separators=(",", ":"), ensure_ascii=False))
+' 2>/dev/null || true)
+  fi
+  if [ -z "$PAYLOAD" ]; then
+    MANIFEST_NL='
+'
+    case "$MANIFEST" in
+      *"$MANIFEST_NL"*) ;;
+      *)
+        PAYLOAD=$(printf '%s' "$MANIFEST" \
+          | sed 's/,"key_id":"[0-9a-fA-F]*"//; s/,"signature":"[0-9a-fA-F]*"//')
+        ;;
+    esac
+  fi
+  if [ -z "$PAYLOAD" ]; then
+    echo "Error: could not reconstruct the signed manifest payload (install python3 for reliable verification)"
+    rm -f "$MANIFEST_FILE"
+    exit 1
+  fi
   PUBKEY_FILE=$(mktemp) && chmod 600 "$PUBKEY_FILE"
   SIG_FILE=$(mktemp) && chmod 600 "$SIG_FILE"
   PAYLOAD_FILE=$(mktemp) && chmod 600 "$PAYLOAD_FILE"
