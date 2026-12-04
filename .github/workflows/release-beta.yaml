@@ -74,7 +74,7 @@ jobs:
           cp dist/darwin/amd64/uptriva-agent ghassets/uptriva-agent-darwin-amd64
           cp dist/darwin/arm64/uptriva-agent ghassets/uptriva-agent-darwin-arm64
           go run ./tools/releasemanifest -dir dist -repo Uptriva/uptriva-agent -tag "v${VERSION}-beta.${{ github.run_number }}" -out ghassets/manifest.json
-          grep -q '"signature": "[0-9a-f]\{128\}"' ghassets/manifest.json || { echo "manifest is unsigned"; exit 1; }
+          grep -q '"signature": *"[0-9a-f]\{128\}"' ghassets/manifest.json || { echo "manifest is unsigned"; exit 1; }
 
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
