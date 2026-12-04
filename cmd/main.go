@@ -167,31 +167,32 @@ func signPayload(payload []byte, apiKey string) string {
 }
 
 type MetricsPayload struct {
-	CPUUsage         float64  `json:"cpu_usage"`
-	CPUCores         int      `json:"cpu_cores"`
-	RAMUsage         float64  `json:"ram_usage"`
-	DiskUsage        float64  `json:"disk_usage"`
-	NetIn            int64    `json:"net_in"`
-	NetOut           int64    `json:"net_out"`
-	Processes        string   `json:"processes"`
-	Interval         int      `json:"interval"`
-	Version          string   `json:"version"`
-	Load1            float64  `json:"load_1"`
-	Load5            float64  `json:"load_5"`
-	Load15           float64  `json:"load_15"`
-	UptimeSecs       uint64   `json:"uptime_secs"`
-	MemoryJSON       string   `json:"memory_detail"`
-	DisksJSON        string   `json:"disks_detail"`
-	SystemdJSON      string   `json:"systemd_units"`
-	FailedUnits      string   `json:"failed_units"`
-	SelfPingMs       int      `json:"self_ping_ms"`
-	CheckTypes       []string `json:"check_types,omitempty"`
-	ReadOnly         bool     `json:"read_only,omitempty"`
-	CPUBreakdownJSON string   `json:"cpu_breakdown,omitempty"`
-	DiskIOJSON       string   `json:"disk_io,omitempty"`
-	PortsJSON        string   `json:"listen_ports,omitempty"`
-	SmartJSON        string   `json:"smart_drives,omitempty"`
-	SystemInfoJSON   string   `json:"system_info,omitempty"`
+	CPUUsage         float64            `json:"cpu_usage"`
+	CPUCores         int                `json:"cpu_cores"`
+	RAMUsage         float64            `json:"ram_usage"`
+	DiskUsage        float64            `json:"disk_usage"`
+	NetIn            int64              `json:"net_in"`
+	NetOut           int64              `json:"net_out"`
+	Processes        string             `json:"processes"`
+	Interval         int                `json:"interval"`
+	Version          string             `json:"version"`
+	Load1            float64            `json:"load_1"`
+	Load5            float64            `json:"load_5"`
+	Load15           float64            `json:"load_15"`
+	UptimeSecs       uint64             `json:"uptime_secs"`
+	MemoryJSON       string             `json:"memory_detail"`
+	DisksJSON        string             `json:"disks_detail"`
+	SystemdJSON      string             `json:"systemd_units"`
+	FailedUnits      string             `json:"failed_units"`
+	SelfPingMs       int                `json:"self_ping_ms"`
+	CheckTypes       []string           `json:"check_types,omitempty"`
+	ReadOnly         bool               `json:"read_only,omitempty"`
+	CPUBreakdownJSON string             `json:"cpu_breakdown,omitempty"`
+	DiskIOJSON       string             `json:"disk_io,omitempty"`
+	PortsJSON        string             `json:"listen_ports,omitempty"`
+	SmartJSON        string             `json:"smart_drives,omitempty"`
+	SystemInfoJSON   string             `json:"system_info,omitempty"`
+	Capabilities     []CapabilityReport `json:"capabilities,omitempty"`
 }
 
 func collectMetrics(apiURL string) (MetricsPayload, error) {
@@ -299,6 +300,9 @@ func collectMetricsWithInterval(apiURL string, interval int) (MetricsPayload, er
 	p.CheckTypes = agentSupportedCheckTypes
 	if cfg, err := loadConfig(); err == nil {
 		p.ReadOnly = readOnlyMode(&cfg)
+	}
+	if caps := drainPendingCapabilities(); len(caps) > 0 {
+		p.Capabilities = caps
 	}
 	return p, nil
 }
@@ -1147,6 +1151,7 @@ func main() {
 	}
 
 	go startMonitorChecker(config.APIURL, config.Token)
+	go startInventoryReporter()
 
 	if config.LogWatchEnabled || envFlagEnabled("AGENT_LOG_WATCH") {
 		go startLogWatcher(config)
