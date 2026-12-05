@@ -119,6 +119,38 @@ func capString(v interface{}) string {
 	return ""
 }
 
+func composeProjectService(labels interface{}) (string, string) {
+	project, service := "", ""
+	addPair := func(k, v string) {
+		switch k {
+		case "com.docker.compose.project", "io.podman.compose.project":
+			if project == "" {
+				project = v
+			}
+		case "com.docker.compose.service", "io.podman.compose.service":
+			if service == "" {
+				service = v
+			}
+		}
+	}
+	switch lv := labels.(type) {
+	case string:
+		for _, part := range strings.Split(lv, ",") {
+			kv := strings.SplitN(part, "=", 2)
+			if len(kv) == 2 {
+				addPair(strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1]))
+			}
+		}
+	case map[string]interface{}:
+		for k, v := range lv {
+			if s, ok := v.(string); ok {
+				addPair(k, s)
+			}
+		}
+	}
+	return project, service
+}
+
 func parseDockerPSLines(out string, maxItems int) []map[string]interface{} {
 	items := []map[string]interface{}{}
 	for _, line := range strings.Split(out, "\n") {
@@ -137,12 +169,17 @@ func parseDockerPSLines(out string, maxItems int) []map[string]interface{} {
 		if name == "" {
 			continue
 		}
-		items = append(items, map[string]interface{}{
+		item := map[string]interface{}{
 			"name":   name,
 			"image":  capString(row["Image"]),
 			"state":  strings.ToLower(capString(row["State"])),
 			"status": capString(row["Status"]),
-		})
+		}
+		if project, service := composeProjectService(row["Labels"]); project != "" {
+			item["project"] = project
+			item["service"] = service
+		}
+		items = append(items, item)
 		if len(items) >= maxItems {
 			break
 		}
@@ -184,12 +221,17 @@ func collectPodmanContainers() ([]map[string]interface{}, string) {
 		if name == "" {
 			continue
 		}
-		items = append(items, map[string]interface{}{
+		item := map[string]interface{}{
 			"name":   name,
 			"image":  capString(row["Image"]),
 			"state":  strings.ToLower(capString(row["State"])),
 			"status": capString(row["Status"]),
-		})
+		}
+		if project, service := composeProjectService(row["Labels"]); project != "" {
+			item["project"] = project
+			item["service"] = service
+		}
+		items = append(items, item)
 		if len(items) >= inventoryMaxItems {
 			break
 		}
