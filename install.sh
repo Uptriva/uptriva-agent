@@ -23,6 +23,9 @@ for i in "$@"; do
     --allow-unsigned)
       ALLOW_UNSIGNED=1
       ;;
+    --read-only)
+      READ_ONLY=1
+      ;;
   esac
 done
 TOKEN="${TOKEN:-${AGENT_TOKEN:-}}"
@@ -309,7 +312,11 @@ if [ -n "$TOKEN" ]; then
   echo "Registering agent with token..."
   cd "$CONFIG_DIR" || exit 1
   $SUDO rm -f "$CONFIG_DIR/agent_config.json"
-  $SUDO env AGENT_TOKEN="$TOKEN" "$BIN_DIR/uptriva-agent" &
+  RO_FLAG=""
+  if [ "${READ_ONLY:-0}" = "1" ]; then
+    RO_FLAG="-read-only"
+  fi
+  $SUDO env AGENT_TOKEN="$TOKEN" "$BIN_DIR/uptriva-agent" $RO_FLAG &
   AGENT_PID=$!
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     if [ -f "$CONFIG_DIR/agent_config.json" ]; then
