@@ -187,12 +187,73 @@ func parseDockerPSLines(out string, maxItems int) []map[string]interface{} {
 	return items
 }
 
+func collectContainerStats(binary string) map[string]map[string]string {
+	out, err := runInventoryCmd(inventoryCmdTimeout, binary, "stats", "--no-stream", "--format", "{{json .}}")
+	if err != nil {
+		return nil
+	}
+	stats := map[string]map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var row map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			continue
+		}
+		name := capString(row["Name"])
+		if name == "" {
+			continue
+		}
+		entry := map[string]string{}
+		if v := capString(row["CPUPerc"]); v != "" {
+			entry["cpu"] = v
+		}
+		if v := capString(row["MemPerc"]); v != "" {
+			entry["mem"] = v
+		}
+		if v := capString(row["MemUsage"]); v != "" {
+			entry["mem_usage"] = v
+		}
+		if len(entry) > 0 {
+			stats[name] = entry
+		}
+	}
+	if len(stats) == 0 {
+		return nil
+	}
+	return stats
+}
+
+func enrichItemsWithStats(items []map[string]interface{}, stats map[string]map[string]string) {
+	if len(stats) == 0 {
+		return
+	}
+	for _, item := range items {
+		name, _ := item["name"].(string)
+		if st, ok := stats[name]; ok {
+			if v := st["cpu"]; v != "" {
+				item["cpu"] = v
+			}
+			if v := st["mem"]; v != "" {
+				item["mem"] = v
+			}
+			if v := st["mem_usage"]; v != "" {
+				item["mem_usage"] = v
+			}
+		}
+	}
+}
+
 func collectDockerContainers() ([]map[string]interface{}, string) {
 	out, err := runInventoryCmd(inventoryCmdTimeout, "docker", "ps", "-a", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err.Error()
 	}
-	return parseDockerPSLines(out, inventoryMaxItems), ""
+	items := parseDockerPSLines(out, inventoryMaxItems)
+	enrichItemsWithStats(items, collectContainerStats("docker"))
+	return items, ""
 }
 
 func collectPodmanContainers() ([]map[string]interface{}, string) {
@@ -236,6 +297,7 @@ func collectPodmanContainers() ([]map[string]interface{}, string) {
 			break
 		}
 	}
+	enrichItemsWithStats(items, collectContainerStats("podman"))
 	return items, ""
 }
 
