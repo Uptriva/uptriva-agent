@@ -375,6 +375,15 @@ func applyFeatureFlags(cfg *Config, params map[string]string) string {
 		cfg.ReadOnlyMode = truthy(v)
 		applied = append(applied, "read_only="+strconv.FormatBool(cfg.ReadOnlyMode))
 	}
+	betaFlipped := false
+	if v, ok := params["beta_channel"]; ok {
+		nv := truthy(v)
+		if nv != cfg.BetaChannel {
+			betaFlipped = true
+		}
+		cfg.BetaChannel = nv
+		applied = append(applied, "beta_channel="+strconv.FormatBool(cfg.BetaChannel))
+	}
 	if v, ok := params["watch_files"]; ok {
 		var files []string
 		for _, f := range strings.Split(v, ",") {
@@ -404,6 +413,13 @@ func applyFeatureFlags(cfg *Config, params map[string]string) string {
 	}
 	if err := saveConfig(*cfg); err != nil {
 		return fmt.Sprintf("ERROR: flags applied in memory but config save failed: %v", err)
+	}
+	if betaFlipped {
+		cfgCopy := *cfg
+		go func() {
+			time.Sleep(5 * time.Second)
+			performUpdate(&cfgCopy)
+		}()
 	}
 	return "applied: " + strings.Join(applied, ", ")
 }
