@@ -531,10 +531,12 @@ func fetchManifestFromGitHub(betaChannel bool) (*AgentManifest, error) {
 		}
 		found := false
 		for _, r := range releases {
-			if r.Prerelease {
+			if !r.Prerelease {
+				continue
+			}
+			if !found || compareVersions(r.TagName, release.TagName) > 0 {
 				release = r
 				found = true
-				break
 			}
 		}
 		if !found {
