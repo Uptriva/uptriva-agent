@@ -1276,8 +1276,26 @@ func runConnectionCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 	case "db_connect":
 		status, latency, msg := checkDBConnect(monitor.Target, monitor.Settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "swarm_service":
+		status, latency, msg := checkSwarmServiceConn(monitor.Target, monitor.Settings)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
 	}
 	return MonitorCheckResult{}, false
+}
+
+func checkSwarmServiceConn(target string, settings json.RawMessage) (string, int, string) {
+	var s infraSettings
+	json.Unmarshal(settings, &s)
+	s.Service = strings.TrimSpace(target)
+	if s.Service == "" {
+		return checkDockerSwarm(target, settings)
+	}
+	return checkDockerSwarm(target, mustJSON(s))
+}
+
+func mustJSON(v infraSettings) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 func checkDaemonPing(runtime string) (string, int, string) {
