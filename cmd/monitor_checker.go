@@ -1248,6 +1248,65 @@ var agentSupportedCheckTypes = []string{
 	"rabbitmq", "kafka", "mqtt", "snmp",
 }
 
+type connectionCheckSettings struct {
+	Check   string `json:"check"`
+	Runtime string `json:"runtime"`
+}
+
+func runConnectionCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
+	var cs connectionCheckSettings
+	json.Unmarshal(monitor.Settings, &cs)
+	switch cs.Check {
+	case "container_state":
+		runtime := strings.TrimSpace(cs.Runtime)
+		if runtime == "" {
+			runtime = "docker"
+		}
+		status, latency, msg := checkContainerRuntime(runtime, monitor.Target, monitor.Settings)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "daemon_ping":
+		status, latency, msg := checkDaemonPing(cs.Runtime)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "deployment_ready":
+		status, latency, msg, metrics := checkKubeDeployment(monitor.Target, monitor.Settings)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg, Metrics: metrics}, true
+	case "api_ready":
+		status, latency, msg := checkKubernetes(monitor.Target, monitor.Settings)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "db_connect":
+		status, latency, msg := checkDBConnect(monitor.Target, monitor.Settings)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	}
+	return MonitorCheckResult{}, false
+}
+
+func checkDaemonPing(runtime string) (string, int, string) {
+	binary := strings.TrimSpace(runtime)
+	if binary == "" {
+		binary = "docker"
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, binary, "info", "-f", "{{.ServerVersion}}").CombinedOutput()
+	latency := int(time.Since(start).Milliseconds())
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 120 {
+			msg = msg[:120]
+		}
+		if msg == "" {
+			msg = binary + " daemon not reachable"
+		}
+		return "down", latency, binary + " daemon ping failed: " + msg
+	}
+	version := strings.TrimSpace(string(out))
+	if version == "" {
+		return "down", latency, binary + " daemon returned no server version"
+	}
+	return "up", latency, binary + " daemon v" + version + " reachable"
+}
+
 func runMonitorCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 	if isBlockedTarget(monitor.Target) {
 		return MonitorCheckResult{Status: "down", Latency: 0, Message: "blocked target: link-local/cloud-metadata addresses are not allowed"}, true
@@ -1353,6 +1412,8 @@ func runMonitorCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 	case "snmp":
 		status, latency, msg := checkSNMP(monitor.Target, monitor.Settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "connection":
+		return runConnectionCheck(monitor)
 	default:
 		return MonitorCheckResult{}, false
 	}
