@@ -1305,7 +1305,11 @@ func main() {
 				fmt.Printf("[agent] failed to send metrics: %v\n", err)
 				continue
 			}
+			wantInventory := resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Header.Get("X-Want-Inventory") == "1"
 			resp.Body.Close()
+			if wantInventory {
+				go forceInventoryNow()
+			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				confirmUpdate()
 			}

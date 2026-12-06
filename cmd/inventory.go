@@ -618,6 +618,21 @@ func startInventoryReporter() {
 	}
 }
 
+func forceInventoryNow() {
+	avail := probeCapabilityAvailability()
+	reports := buildCapabilityReports(avail)
+	hash := hashCapabilityReports(reports)
+	now := time.Now()
+	invState.Lock()
+	invState.avail = avail
+	invState.probed = true
+	invState.lastCollect = now
+	invState.lastSend = now
+	invState.lastHash = hash
+	invState.pending = reports
+	invState.Unlock()
+}
+
 func drainPendingCapabilities() []CapabilityReport {
 	invState.Lock()
 	defer invState.Unlock()
