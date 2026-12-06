@@ -133,7 +133,7 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 		_ = json.Unmarshal([]byte(cmd.Params), &params)
 	}
 
-	if readOnlyMode(cfg) && cmd.Command != "set_feature_flags" && cmd.Command != "collect_diagnostics" {
+	if readOnlyMode(cfg) && cmd.Command != "set_feature_flags" && cmd.Command != "collect_diagnostics" && cmd.Command != "container_logs" {
 		ackAgentCommand(apiURL, token, cmd.ID, "failed", cmd.Command+" is disabled — agent runs in read-only mode (read_only / AGENT_READ_ONLY)")
 		return
 	}
@@ -168,6 +168,8 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 		result = runScript(params["script"])
 	case "collect_diagnostics":
 		result = collectDiagnostics(apiURL)
+	case "container_logs":
+		result = readContainerLogs(params["runtime"], params["target"], params["tail"])
 	case "update_packages":
 		if !systemCommandsAllowed(cfg) {
 			status = "failed"
@@ -234,6 +236,54 @@ func restartService(service string) string {
 		return fmt.Sprintf("ERROR: restart failed: %v — %s", err, truncate(string(out), 2000))
 	}
 	return fmt.Sprintf("service %s restarted", service)
+}
+
+var containerTargetRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
+
+func readContainerLogs(runtimeName, target, tailRaw string) string {
+	runtimeName = strings.ToLower(strings.TrimSpace(runtimeName))
+	if runtimeName == "" {
+		runtimeName = "docker"
+	}
+	if runtimeName != "docker" && runtimeName != "podman" {
+		return "ERROR: runtime must be docker or podman"
+	}
+	target = strings.TrimSpace(target)
+	if !containerTargetRe.MatchString(target) {
+		return "ERROR: invalid container name"
+	}
+	tail := 120
+	if n, err := strconv.Atoi(strings.TrimSpace(tailRaw)); err == nil {
+		tail = n
+	}
+	if tail < 20 {
+		tail = 20
+	}
+	if tail > 200 {
+		tail = 200
+	}
+	if _, err := exec.LookPath(runtimeName); err != nil {
+		return "ERROR: " + runtimeName + " is not installed on this host"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, runtimeName, "logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
+	out, err := cmd.CombinedOutput()
+	text := strings.ReplaceAll(string(out), "\x00", "")
+	if len(text) > 7000 {
+		text = text[len(text)-7000:]
+	}
+	if err != nil {
+		msg := truncate(strings.TrimSpace(text), 1000)
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "ERROR: " + msg
+	}
+	if strings.TrimSpace(text) == "" {
+		return "No log output in the selected tail."
+	}
+	return strings.TrimRight(text, "\n")
 }
 
 func runScript(script string) string {
