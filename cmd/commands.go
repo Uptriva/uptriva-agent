@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -138,6 +141,11 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 		return
 	}
 
+	if !readOnlyCommand(cmd.Command) && !remoteCommandsEnabled(cfg) {
+		ackAgentCommand(apiURL, token, cmd.ID, "failed", cmd.Command+" requires remote commands enabled on this agent — run uptriva-agent -remote-commands or set AGENT_ENABLE_COMMANDS=true")
+		return
+	}
+
 	status := "completed"
 	var result string
 
@@ -189,6 +197,10 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 	}
 
 	ackAgentCommand(apiURL, token, cmd.ID, status, result)
+}
+
+func readOnlyCommand(name string) bool {
+	return name == "container_logs" || name == "collect_diagnostics"
 }
 
 func ackAgentCommand(apiURL, token, commandID, status, result string) {
@@ -262,14 +274,21 @@ func readContainerLogs(runtimeName, target, tailRaw string) string {
 	if tail > 200 {
 		tail = 200
 	}
+	if text, err := readContainerLogsViaAPI(runtimeName, target, tail); err == nil {
+		return finishContainerLogText(text, nil)
+	}
 	if _, err := exec.LookPath(runtimeName); err != nil {
-		return "ERROR: " + runtimeName + " is not installed on this host"
+		return "ERROR: " + runtimeName + " socket not reachable and CLI is not installed on this host"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, runtimeName, "logs", "--timestamps", "--tail", strconv.Itoa(tail), target)
 	out, err := cmd.CombinedOutput()
-	text := strings.ReplaceAll(string(out), "\x00", "")
+	return finishContainerLogText(string(out), err)
+}
+
+func finishContainerLogText(raw string, err error) string {
+	text := strings.ReplaceAll(raw, "\x00", "")
 	if len(text) > 7000 {
 		text = text[len(text)-7000:]
 	}
@@ -284,6 +303,99 @@ func readContainerLogs(runtimeName, target, tailRaw string) string {
 		return "No log output in the selected tail."
 	}
 	return strings.TrimRight(text, "\n")
+}
+
+func containerSocketPath(runtimeName string) string {
+	if runtimeName == "podman" {
+		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" && fileExistsMostly(xdg+"/podman/podman.sock") {
+			return xdg + "/podman/podman.sock"
+		}
+		if fileExistsMostly("/run/podman/podman.sock") {
+			return "/run/podman/podman.sock"
+		}
+	}
+	if env := os.Getenv("DOCKER_HOST"); strings.HasPrefix(env, "unix://") && fileExistsMostly(strings.TrimPrefix(env, "unix://")) {
+		return strings.TrimPrefix(env, "unix://")
+	}
+	if fileExistsMostly("/var/run/docker.sock") {
+		return "/var/run/docker.sock"
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" && fileExistsMostly(xdg+"/docker.sock") {
+		return xdg + "/docker.sock"
+	}
+	if home, err := os.UserHomeDir(); err == nil && fileExistsMostly(home+"/.docker/run/docker.sock") {
+		return home + "/.docker/run/docker.sock"
+	}
+	return ""
+}
+
+func containerSocketClient(sock string) *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+}
+
+func readContainerLogsViaAPI(runtimeName, target string, tail int) (string, error) {
+	sock := containerSocketPath(runtimeName)
+	if sock == "" {
+		return "", fmt.Errorf("no %s socket found", runtimeName)
+	}
+	client := containerSocketClient(sock)
+	tty := false
+	inspectURL := "http://socket/v1.41/containers/" + url.PathEscape(target) + "/json"
+	if resp, err := client.Get(inspectURL); err == nil {
+		var info struct {
+			Config struct {
+				Tty bool `json:"Tty"`
+			} `json:"Config"`
+		}
+		if resp.StatusCode == 200 && json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info) == nil {
+			tty = info.Config.Tty
+		}
+		resp.Body.Close()
+	} else {
+		return "", err
+	}
+	logsURL := "http://socket/v1.41/containers/" + url.PathEscape(target) + "/logs?stdout=1&stderr=1&timestamps=1&tail=" + strconv.Itoa(tail)
+	resp, err := client.Get(logsURL)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<21))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("%s api returned %d", runtimeName, resp.StatusCode)
+	}
+	if tty {
+		return string(body), nil
+	}
+	return demuxContainerLogStream(body), nil
+}
+
+func demuxContainerLogStream(raw []byte) string {
+	var out strings.Builder
+	pos := 0
+	for pos+8 <= len(raw) {
+		size := int(binary.BigEndian.Uint32(raw[pos+4 : pos+8]))
+		if size < 0 || pos+8+size > len(raw) || raw[pos] > 2 {
+			return string(raw)
+		}
+		out.Write(raw[pos+8 : pos+8+size])
+		pos += 8 + size
+	}
+	if pos == 0 {
+		return string(raw)
+	}
+	return out.String()
 }
 
 func runScript(script string) string {

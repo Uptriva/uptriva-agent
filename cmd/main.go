@@ -531,16 +531,13 @@ func fetchManifestFromGitHub(betaChannel bool) (*AgentManifest, error) {
 		}
 		found := false
 		for _, r := range releases {
-			if !r.Prerelease {
-				continue
-			}
 			if !found || compareVersions(r.TagName, release.TagName) > 0 {
 				release = r
 				found = true
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("no beta release found on github")
+			return nil, fmt.Errorf("no release found on github")
 		}
 	} else {
 		resp, err := githubAPIGet(apiBase + "/releases/latest")
@@ -1265,9 +1262,7 @@ func main() {
 	for {
 		select {
 		case <-commandTicker.C:
-			if remoteCommandsEnabled(&config) {
-				pollAgentCommands(config.APIURL, config.Token, &config)
-			}
+			pollAgentCommands(config.APIURL, config.Token, &config)
 		case <-updateCh:
 			if autoUpdate && performUpdate(&config) {
 				os.Exit(0)
