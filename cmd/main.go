@@ -602,22 +602,40 @@ func downloadFile(assetURL string) (*http.Response, error) {
 	return resp, nil
 }
 
+func parseVersionParts(v string) ([]int, []string) {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if i := strings.IndexByte(v, '+'); i >= 0 {
+		v = v[:i]
+	}
+	core := v
+	var prerelease []string
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		core = v[:i]
+		prerelease = strings.Split(v[i+1:], ".")
+	}
+	parts := strings.Split(core, ".")
+	numbers := make([]int, len(parts))
+	for i, part := range parts {
+		n, _ := strconv.Atoi(part)
+		numbers[i] = n
+	}
+	return numbers, prerelease
+}
+
 func compareVersions(a, b string) int {
-	a = strings.TrimPrefix(strings.TrimSpace(a), "v")
-	b = strings.TrimPrefix(strings.TrimSpace(b), "v")
-	aParts := strings.Split(a, ".")
-	bParts := strings.Split(b, ".")
-	maxLen := len(aParts)
-	if len(bParts) > maxLen {
-		maxLen = len(bParts)
+	aNums, aPre := parseVersionParts(a)
+	bNums, bPre := parseVersionParts(b)
+	maxLen := len(aNums)
+	if len(bNums) > maxLen {
+		maxLen = len(bNums)
 	}
 	for i := 0; i < maxLen; i++ {
 		var aNum, bNum int
-		if i < len(aParts) {
-			fmt.Sscanf(aParts[i], "%d", &aNum)
+		if i < len(aNums) {
+			aNum = aNums[i]
 		}
-		if i < len(bParts) {
-			fmt.Sscanf(bParts[i], "%d", &bNum)
+		if i < len(bNums) {
+			bNum = bNums[i]
 		}
 		if aNum < bNum {
 			return -1
@@ -625,6 +643,44 @@ func compareVersions(a, b string) int {
 		if aNum > bNum {
 			return 1
 		}
+	}
+	if len(aPre) == 0 && len(bPre) == 0 {
+		return 0
+	}
+	if len(aPre) == 0 {
+		return 1
+	}
+	if len(bPre) == 0 {
+		return -1
+	}
+	for i := 0; i < len(aPre) && i < len(bPre); i++ {
+		if aPre[i] == bPre[i] {
+			continue
+		}
+		aNum, aErr := strconv.Atoi(aPre[i])
+		bNum, bErr := strconv.Atoi(bPre[i])
+		if aErr == nil && bErr == nil {
+			if aNum < bNum {
+				return -1
+			}
+			return 1
+		}
+		if aErr == nil {
+			return -1
+		}
+		if bErr == nil {
+			return 1
+		}
+		if aPre[i] < bPre[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(aPre) < len(bPre) {
+		return -1
+	}
+	if len(aPre) > len(bPre) {
+		return 1
 	}
 	return 0
 }

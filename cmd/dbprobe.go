@@ -67,6 +67,16 @@ func dialTimeout(host string) (net.Conn, error) {
 	return net.DialTimeout("tcp", host, 8*time.Second)
 }
 
+func postgresStartupMessage() []byte {
+	params := []byte("user\x00uptriva_probe\x00database\x00postgres\x00\x00")
+	payload := make([]byte, 4)
+	binary.BigEndian.PutUint32(payload, 196608)
+	payload = append(payload, params...)
+	msg := make([]byte, 4)
+	binary.BigEndian.PutUint32(msg, uint32(len(payload)+4))
+	return append(msg, payload...)
+}
+
 func probePostgres(host string) (string, error) {
 	conn, err := dialTimeout(host)
 	if err != nil {
@@ -75,15 +85,7 @@ func probePostgres(host string) (string, error) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
 
-	params := "user uptriva_probe database postgres"
-	payload := make([]byte, 4)
-	binary.BigEndian.PutUint32(payload, 196608)
-	payload = append(payload, []byte(params)...)
-	payload = append(payload, 0, 0)
-	msg := make([]byte, 4)
-	binary.BigEndian.PutUint32(msg, uint32(len(payload)+4))
-	msg = append(msg, payload...)
-	if _, err := conn.Write(msg); err != nil {
+	if _, err := conn.Write(postgresStartupMessage()); err != nil {
 		return "", fmt.Errorf("startup write failed: %v", err)
 	}
 	head := make([]byte, 5)
