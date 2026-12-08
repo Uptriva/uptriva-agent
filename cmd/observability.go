@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -107,6 +108,14 @@ func cleanObservabilityMessage(message string) string {
 		message = message[:observabilityMaxMessage]
 	}
 	return message
+}
+
+func observabilityRandomID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%x", b[:])
+	}
+	return fmt.Sprintf("%d", time.Now().UnixNano())
 }
 
 func observabilityEventID(parts ...string) string {
