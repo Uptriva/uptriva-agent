@@ -109,6 +109,7 @@ The agent stores configuration in `agent_config.json` in its working directory.
   "system_posture_enabled": false,
   "container_watch_enabled": false,
   "log_watch_enabled": false,
+  "observability_enabled": false,
   "enable_remote_commands": false,
   "allow_exec_script": false,
   "disable_remote_commands": false
@@ -138,6 +139,7 @@ These features emit agent events to the platform. Most require Linux and read ac
 - `system_posture_enabled` — emits `agent.reboot_required`/`agent.reboot_cleared` and `agent.firewall_active`/`agent.firewall_inactive` state changes
 - `container_watch_enabled` — tracks Docker/Podman containers and emits `agent.container_started`/`agent.container_stopped`
 - `log_watch_enabled` — tails the system journal (Linux) or `/var/log` files and matches log lines against built-in rules (failed SSH logins, OOM kills, segfaults, storage errors) plus optional server-pushed rules, emitting `agent.log_match` events
+- `observability_enabled` — continuously streams raw system journal/file logs and, when `kubectl` plus a readable kubeconfig are present, Kubernetes container logs to Uptriva. It also collects per-container pod CPU and memory every 30 seconds when Kubernetes metrics-server is available. Raw logs can contain sensitive application data; enable this only on trusted hosts. `AGENT_DISABLE_HOST_LOGS=true`, `AGENT_DISABLE_KUBE_LOGS=true`, and `AGENT_DISABLE_KUBE_METRICS=true` disable individual pipelines, and `AGENT_KUBE_LOG_MAX_STREAMS` caps concurrent pod log streams (default 100, maximum 500)
 
 ### Remote commands (default off)
 
@@ -156,6 +158,8 @@ uptriva-agent --allow-exec-script                      # also allow exec_script
 uptriva-agent --no-remote-commands                     # disable remote exec
 uptriva-agent --read-only                              # observe only: config changes ok, no host commands
 uptriva-agent --no-read-only                           # back to full command mode
+uptriva-agent --observability
+uptriva-agent --no-observability
 uptriva-agent --beta update                            # switch to beta channel (persisted)
 ```
 
@@ -163,6 +167,7 @@ uptriva-agent --beta update                            # switch to beta channel 
 AGENT_SECURITY_EVENTS=true AGENT_PKG_MONITORING=true uptriva-agent
 AGENT_ENABLE_COMMANDS=true AGENT_ALLOW_EXEC_SCRIPT=true uptriva-agent
 AGENT_READ_ONLY=true uptriva-agent
+AGENT_OBSERVABILITY=true uptriva-agent
 ```
 
 To avoid exposing the token in the process list, `AGENT_TOKEN` can be used instead of `--token`. The config file location can be overridden with `UPTRIVA_AGENT_CONFIG`.
@@ -200,7 +205,7 @@ Things you should know before running this on your servers:
 - **install.sh verifies the same signature.** The installer embeds the release public key and refuses unsigned or incorrectly signed manifests. Pass `--allow-unsigned` only for development builds.
 - **SSH/SFTP monitors trust any host key by default.** Set `host_key` in the monitor settings to an OpenSSH public key (`ssh-ed25519 AAAA...`) to pin it. Without pinning, credentials may be exposed to a MITM on hostile networks.
 - **Remote commands are off by default.** Enabling them lets the platform restart services, reboot the host, update packages, or run scripts (`exec_script` needs an extra flag). Review `cmd/commands.go` before opting in.
-- **What leaves the host:** system metrics, process names, listening ports, systemd units, and host identity. Opt-in features can additionally send journal lines, SSH/sudo events, k8s pod log tails (requires `collect_logs` in the monitor settings), and file-change events. Monitor check results may include credentials the platform assigns to this agent.
+- **What leaves the host:** system metrics, process names, listening ports, systemd units, and host identity. Opt-in features can additionally send journal lines, SSH/sudo events, continuous host and Kubernetes container logs, Kubernetes pod resource usage, k8s pod log tails (requires `collect_logs` in the monitor settings), and file-change events. Monitor check results may include credentials the platform assigns to this agent.
 - **Your token is stored in cleartext** in `agent_config.json` (mode 0600). Protect the file accordingly.
 
 ## Building from source

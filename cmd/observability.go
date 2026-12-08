@@ -1,0 +1,665 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	observabilityQueueSize     = 10000
+	observabilityBatchSize     = 150
+	observabilityFlushInterval = 2 * time.Second
+	observabilityMaxMessage    = 2048
+	kubeLogStreamPollInterval  = 30 * time.Second
+	kubeMetricsInterval        = 30 * time.Second
+)
+
+var (
+	observabilitySecretPattern = regexp.MustCompile(`(?i)((authorization|token|password|secret|api[_-]?key)\s*[:=]\s*)([^\s,;]+)`)
+	observabilityBearerPattern = regexp.MustCompile(`(?i)bearer\s+[a-z0-9._~-]+`)
+)
+
+type observabilityLogEntry struct {
+	EventID   string `json:"event_id"`
+	Ts        string `json:"ts"`
+	Source    string `json:"source"`
+	Host      string `json:"host"`
+	Unit      string `json:"unit,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Pod       string `json:"pod,omitempty"`
+	Container string `json:"container,omitempty"`
+	Severity  string `json:"severity"`
+	Message   string `json:"message"`
+}
+
+type kubePodMetricSample struct {
+	Ts          string  `json:"ts"`
+	Namespace   string  `json:"namespace"`
+	Pod         string  `json:"pod"`
+	Container   string  `json:"container"`
+	CPUMilli    float64 `json:"cpu_millicores"`
+	MemoryBytes uint64  `json:"memory_bytes"`
+}
+
+type observabilityLogBatcher struct {
+	mu      sync.Mutex
+	apiURL  string
+	token   string
+	host    string
+	entries []observabilityLogEntry
+	dropped uint64
+}
+
+func observabilityEnabled(cfg Config) bool {
+	return cfg.ObservabilityEnabled || envFlagEnabled("AGENT_OBSERVABILITY")
+}
+
+func observabilityHostLogsEnabled() bool {
+	return !envFlagEnabled("AGENT_DISABLE_HOST_LOGS")
+}
+
+func observabilityKubeLogsEnabled() bool {
+	return !envFlagEnabled("AGENT_DISABLE_KUBE_LOGS")
+}
+
+func observabilityKubeMetricsEnabled() bool {
+	return !envFlagEnabled("AGENT_DISABLE_KUBE_METRICS")
+}
+
+func kubeLogMaxStreams() int {
+	if v := strings.TrimSpace(os.Getenv("AGENT_KUBE_LOG_MAX_STREAMS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			if n > 500 {
+				return 500
+			}
+			return n
+		}
+	}
+	return 100
+}
+
+func newObservabilityLogBatcher(cfg Config) *observabilityLogBatcher {
+	host, _ := os.Hostname()
+	return &observabilityLogBatcher{apiURL: cfg.APIURL, token: cfg.Token, host: host}
+}
+
+func cleanObservabilityMessage(message string) string {
+	message = strings.TrimRight(message, "\r\n")
+	message = observabilityBearerPattern.ReplaceAllString(message, "bearer [redacted]")
+	message = observabilitySecretPattern.ReplaceAllString(message, "${1}[redacted]")
+	if len(message) > observabilityMaxMessage {
+		message = message[:observabilityMaxMessage]
+	}
+	return message
+}
+
+func observabilityEventID(parts ...string) string {
+	h := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return hex.EncodeToString(h[:16])
+}
+
+func (b *observabilityLogBatcher) enqueue(entry observabilityLogEntry) {
+	if entry.EventID == "" {
+		entry.EventID = observabilityRandomID()
+	}
+	entry.Message = cleanObservabilityMessage(entry.Message)
+	if entry.Message == "" {
+		return
+	}
+	if entry.Ts == "" {
+		entry.Ts = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	if entry.Host == "" {
+		entry.Host = b.host
+	}
+	if entry.Severity == "" {
+		entry.Severity = "info"
+	}
+	if entry.EventID == "" {
+		entry.EventID = observabilityEventID(entry.Ts, entry.Source, entry.Host, entry.Unit, entry.Namespace, entry.Pod, entry.Container, entry.Message)
+	}
+	b.mu.Lock()
+	if len(b.entries) >= observabilityQueueSize {
+		b.entries = b.entries[1:]
+		b.dropped++
+	}
+	b.entries = append(b.entries, entry)
+	b.mu.Unlock()
+}
+
+func (b *observabilityLogBatcher) sendBatch(batch []observabilityLogEntry) error {
+	body, err := json.Marshal(map[string]interface{}{"logs": batch})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", b.apiURL+"/api/v1/uptime/agents/logs", bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Agent-Token", b.token)
+	resp, err := newAPIClient(10 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (b *observabilityLogBatcher) flushOnce() error {
+	b.mu.Lock()
+	n := len(b.entries)
+	if n == 0 {
+		b.mu.Unlock()
+		return nil
+	}
+	if n > observabilityBatchSize {
+		n = observabilityBatchSize
+	}
+	batch := append([]observabilityLogEntry(nil), b.entries[:n]...)
+	b.mu.Unlock()
+
+	if err := b.sendBatch(batch); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	if len(b.entries) >= len(batch) {
+		b.entries = b.entries[len(batch):]
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *observabilityLogBatcher) run() {
+	backoff := time.Duration(0)
+	for {
+		if err := b.flushOnce(); err != nil {
+			if backoff == 0 {
+				backoff = 2 * time.Second
+			} else if backoff < 30*time.Second {
+				backoff *= 2
+			}
+			fmt.Printf("[observability] log batch failed: %v\n", err)
+			time.Sleep(backoff)
+			continue
+		}
+		backoff = 0
+		time.Sleep(observabilityFlushInterval)
+	}
+}
+
+func startObservability(cfg Config) {
+	if !observabilityEnabled(cfg) {
+		return
+	}
+	batcher := newObservabilityLogBatcher(cfg)
+	go batcher.run()
+	if observabilityHostLogsEnabled() {
+		go streamHostLogs(batcher)
+	}
+	kubeconfig := findAgentKubeconfig()
+	if kubeconfig != "" && lookPathBin("kubectl") {
+		if observabilityKubeMetricsEnabled() {
+			go streamKubeMetrics(cfg, kubeconfig)
+		}
+		if observabilityKubeLogsEnabled() {
+			manager := newKubeLogManager(kubeconfig, batcher, kubeLogMaxStreams())
+			go manager.run()
+		}
+	}
+	fmt.Printf("[observability] enabled host_logs=%v kubernetes=%v\n", observabilityHostLogsEnabled(), kubeconfig != "")
+}
+
+func streamHostLogs(batcher *observabilityLogBatcher) {
+	if runtime.GOOS == "linux" && lookPathBin("journalctl") {
+		streamJournalLogs(batcher)
+		return
+	}
+	streamFileLogs(batcher)
+}
+
+func streamJournalLogs(batcher *observabilityLogBatcher) {
+	for {
+		cmd := exec.Command("journalctl", "-f", "-o", "json", "--since", "1 minute ago")
+		stdout, err := cmd.StdoutPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			fmt.Printf("[observability] journald stream failed: %v\n", err)
+			time.Sleep(15 * time.Second)
+			continue
+		}
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 1024), 256*1024)
+		for scanner.Scan() {
+			var row struct {
+				Message          string `json:"MESSAGE"`
+				SystemdUnit      string `json:"_SYSTEMD_UNIT"`
+				HostName         string `json:"_HOSTNAME"`
+				SyslogIdentifier string `json:"SYSLOG_IDENTIFIER"`
+				Priority         string `json:"PRIORITY"`
+				Cursor           string `json:"__CURSOR"`
+				RealtimeUS       string `json:"__REALTIME_TIMESTAMP"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &row) != nil || row.Message == "" {
+				continue
+			}
+			ts := time.Now().UTC()
+			if us, err := strconv.ParseInt(row.RealtimeUS, 10, 64); err == nil && us > 0 {
+				ts = time.Unix(0, us*1000).UTC()
+			}
+			unit := row.SystemdUnit
+			if unit == "" {
+				unit = row.SyslogIdentifier
+			}
+			severity := "info"
+			if p, err := strconv.Atoi(row.Priority); err == nil {
+				switch {
+				case p <= 3:
+					severity = "critical"
+				case p == 4:
+					severity = "warning"
+				case p >= 7:
+					severity = "debug"
+				}
+			}
+			eventID := observabilityEventID("journald", row.Cursor)
+			if row.Cursor == "" {
+				eventID = ""
+			}
+			batcher.enqueue(observabilityLogEntry{
+				EventID:  eventID,
+				Ts:       ts.Format(time.RFC3339Nano),
+				Source:   "journald",
+				Host:     row.HostName,
+				Unit:     unit,
+				Severity: severity,
+				Message:  row.Message,
+			})
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		time.Sleep(5 * time.Second)
+	}
+}
+
+func streamFileLogs(batcher *observabilityLogBatcher) {
+	files := existingObservabilityLogFiles()
+	if len(files) == 0 {
+		return
+	}
+	for {
+		args := append([]string{"-F"}, files...)
+		cmd := exec.Command("tail", args...)
+		stdout, err := cmd.StdoutPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			fmt.Printf("[observability] file log stream failed: %v\n", err)
+			time.Sleep(15 * time.Second)
+			continue
+		}
+		reader := bufio.NewReader(stdout)
+		currentFile := ""
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				break
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(line, "==> ") && strings.HasSuffix(line, " <==") {
+				currentFile = strings.TrimSuffix(strings.TrimPrefix(line, "==> "), " <==")
+				continue
+			}
+			if line == "" {
+				continue
+			}
+			unit := currentFile
+			if unit == "" && len(files) == 1 {
+				unit = files[0]
+			}
+			now := time.Now().UTC()
+			batcher.enqueue(observabilityLogEntry{
+				Ts:       now.Format(time.RFC3339Nano),
+				Source:   "file",
+				Unit:     filepath.Base(unit),
+				Severity: "info",
+				Message:  line,
+			})
+		}
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		time.Sleep(5 * time.Second)
+	}
+}
+
+func existingObservabilityLogFiles() []string {
+	candidates := []string{"/var/log/syslog", "/var/log/auth.log", "/var/log/messages", "/var/log/secure"}
+	if runtime.GOOS == "darwin" {
+		candidates = []string{"/var/log/system.log"}
+	}
+	out := []string{}
+	for _, file := range candidates {
+		if _, err := os.Stat(file); err == nil {
+			out = append(out, file)
+		}
+	}
+	return out
+}
+
+type kubeLogStream struct {
+	cancel context.CancelFunc
+}
+
+type kubeLogManager struct {
+	kubeconfig string
+	batcher    *observabilityLogBatcher
+	maxStreams int
+	mu         sync.Mutex
+	streams    map[string]*kubeLogStream
+}
+
+type kubePodListItem struct {
+	Namespace  string
+	Name       string
+	UID        string
+	Node       string
+	Phase      string
+	Containers []string
+}
+
+func newKubeLogManager(kubeconfig string, batcher *observabilityLogBatcher, maxStreams int) *kubeLogManager {
+	return &kubeLogManager{kubeconfig: kubeconfig, batcher: batcher, maxStreams: maxStreams, streams: map[string]*kubeLogStream{}}
+}
+
+func kubeLogStreamKey(namespace, pod, container string) string {
+	return namespace + "/" + pod + "/" + container
+}
+
+func listKubeLogPods(kubeconfig string) []kubePodListItem {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "get", "pods", "-A", "-o", "json").CombinedOutput()
+	if err != nil {
+		return nil
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+				UID       string `json:"uid"`
+			} `json:"metadata"`
+			Spec struct {
+				NodeName   string `json:"nodeName"`
+				Containers []struct {
+					Name string `json:"name"`
+				} `json:"containers"`
+			} `json:"spec"`
+			Status struct {
+				Phase string `json:"phase"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(out, &list) != nil {
+		return nil
+	}
+	pods := []kubePodListItem{}
+	for _, item := range list.Items {
+		pod := kubePodListItem{Namespace: item.Metadata.Namespace, Name: item.Metadata.Name, UID: item.Metadata.UID, Node: item.Spec.NodeName, Phase: item.Status.Phase}
+		for _, container := range item.Spec.Containers {
+			if container.Name != "" {
+				pod.Containers = append(pod.Containers, container.Name)
+			}
+		}
+		pods = append(pods, pod)
+	}
+	return pods
+}
+
+func (m *kubeLogManager) run() {
+	for {
+		m.reconcile()
+		time.Sleep(kubeLogStreamPollInterval)
+	}
+}
+
+func (m *kubeLogManager) reconcile() {
+	pods := listKubeLogPods(m.kubeconfig)
+	desired := map[string]kubePodListItem{}
+	for _, pod := range pods {
+		if pod.Phase != "Running" {
+			continue
+		}
+		for _, container := range pod.Containers {
+			desired[kubeLogStreamKey(pod.Namespace, pod.Name, container)] = pod
+		}
+	}
+	m.mu.Lock()
+	for key, stream := range m.streams {
+		if _, ok := desired[key]; !ok {
+			stream.cancel()
+			delete(m.streams, key)
+		}
+	}
+	for key, pod := range desired {
+		if _, exists := m.streams[key]; exists || len(m.streams) >= m.maxStreams {
+			continue
+		}
+		parts := strings.Split(key, "/")
+		if len(parts) != 3 {
+			continue
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := &kubeLogStream{cancel: cancel}
+		m.streams[key] = stream
+		go m.streamContainer(ctx, stream, pod, parts[2])
+	}
+	m.mu.Unlock()
+}
+
+func parseKubeTimestampLine(line string) (time.Time, string) {
+	idx := strings.IndexByte(line, ' ')
+	if idx <= 0 {
+		return time.Now().UTC(), line
+	}
+	ts, err := time.Parse(time.RFC3339Nano, line[:idx])
+	if err != nil {
+		return time.Now().UTC(), line
+	}
+	return ts.UTC(), strings.TrimPrefix(line[idx+1:], " ")
+}
+
+func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStream, pod kubePodListItem, container string) {
+	since := time.Now().UTC().Add(-2 * time.Minute)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		args := []string{"--kubeconfig", m.kubeconfig, "logs", "-n", pod.Namespace, pod.Name, "-c", container, "--follow", "--timestamps", "--since-time", since.Format(time.RFC3339Nano)}
+		cmd := exec.CommandContext(ctx, "kubectl", args...)
+		stdout, err := cmd.StdoutPipe()
+		if err == nil {
+			cmd.Stderr = io.Discard
+			err = cmd.Start()
+		}
+		if err != nil {
+			time.Sleep(10 * time.Second)
+			continue
+		}
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 1024), 256*1024)
+		for scanner.Scan() {
+			ts, message := parseKubeTimestampLine(scanner.Text())
+			if message == "" {
+				continue
+			}
+			if ts.After(since) {
+				since = ts
+			}
+			m.batcher.enqueue(observabilityLogEntry{
+				EventID:   observabilityEventID("kubernetes", pod.UID, container, ts.Format(time.RFC3339Nano), message),
+				Ts:        ts.Format(time.RFC3339Nano),
+				Source:    "kubernetes",
+				Namespace: pod.Namespace,
+				Pod:       pod.Name,
+				Container: container,
+				Severity:  "info",
+				Message:   message,
+			})
+		}
+		_ = cmd.Wait()
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		since = since.Add(time.Nanosecond)
+		time.Sleep(5 * time.Second)
+	}
+}
+
+func streamKubeMetrics(cfg Config, kubeconfig string) {
+	failures := 0
+	for {
+		samples, err := collectKubePodMetrics(kubeconfig)
+		if err != nil {
+			failures++
+			if failures == 1 || failures%20 == 0 {
+				fmt.Printf("[observability] kubernetes metrics unavailable: %v\n", err)
+			}
+		} else {
+			failures = 0
+			if len(samples) > 0 {
+				if err := sendKubePodMetrics(cfg, samples); err != nil {
+					fmt.Printf("[observability] kubernetes metrics send failed: %v\n", err)
+				}
+			}
+		}
+		time.Sleep(kubeMetricsInterval)
+	}
+}
+
+func collectKubePodMetrics(kubeconfig string) ([]kubePodMetricSample, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "top", "pods", "-A", "--containers", "--no-headers").CombinedOutput()
+	containerScoped := true
+	if err != nil {
+		containerScoped = false
+		out, err = exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "top", "pods", "-A", "--no-headers").CombinedOutput()
+	}
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 160 {
+			msg = msg[:160]
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("%s", msg)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	samples := []kubePodMetricSample{}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if containerScoped {
+			if len(fields) < 5 {
+				continue
+			}
+			samples = append(samples, kubePodMetricSample{
+				Ts:          now,
+				Namespace:   fields[0],
+				Pod:         fields[1],
+				Container:   fields[2],
+				CPUMilli:    parseKubeCPUMilli(fields[3]),
+				MemoryBytes: parseKubeMemoryBytes(fields[4]),
+			})
+			continue
+		}
+		if len(fields) < 4 {
+			continue
+		}
+		samples = append(samples, kubePodMetricSample{
+			Ts:          now,
+			Namespace:   fields[0],
+			Pod:         fields[1],
+			CPUMilli:    parseKubeCPUMilli(fields[2]),
+			MemoryBytes: parseKubeMemoryBytes(fields[3]),
+		})
+	}
+	return samples, nil
+}
+
+func parseKubeCPUMilli(value string) float64 {
+	value = strings.TrimSpace(value)
+	if strings.HasSuffix(value, "m") {
+		v, _ := strconv.ParseFloat(strings.TrimSuffix(value, "m"), 64)
+		return v
+	}
+	if strings.HasSuffix(value, "n") {
+		v, _ := strconv.ParseFloat(strings.TrimSuffix(value, "n"), 64)
+		return v / 1000000
+	}
+	v, _ := strconv.ParseFloat(value, 64)
+	return v * 1000
+}
+
+func parseKubeMemoryBytes(value string) uint64 {
+	value = strings.TrimSpace(value)
+	multipliers := map[string]float64{"Ki": 1024, "Mi": 1024 * 1024, "Gi": 1024 * 1024 * 1024, "Ti": 1024 * 1024 * 1024 * 1024, "K": 1000, "M": 1000 * 1000, "G": 1000 * 1000 * 1000}
+	for suffix, multiplier := range multipliers {
+		if strings.HasSuffix(value, suffix) {
+			v, _ := strconv.ParseFloat(strings.TrimSuffix(value, suffix), 64)
+			return uint64(v * multiplier)
+		}
+	}
+	v, _ := strconv.ParseFloat(value, 64)
+	return uint64(v)
+}
+
+func sendKubePodMetrics(cfg Config, samples []kubePodMetricSample) error {
+	body, err := json.Marshal(map[string]interface{}{"samples": samples})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("POST", cfg.APIURL+"/api/v1/uptime/agents/kube-pod-metrics", bytes.NewBuffer(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Agent-Token", cfg.Token)
+	resp, err := newAPIClient(10 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
+}

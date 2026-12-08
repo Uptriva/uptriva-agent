@@ -65,6 +65,7 @@ type Config struct {
 	SystemPostureEnabled       bool     `json:"system_posture_enabled"`
 	ContainerWatchEnabled      bool     `json:"container_watch_enabled"`
 	LogWatchEnabled            bool     `json:"log_watch_enabled"`
+	ObservabilityEnabled       bool     `json:"observability_enabled"`
 	WatchCerts                 []string `json:"watch_certs"`
 	DisableRemoteCommands      bool     `json:"disable_remote_commands"`
 	EnableRemoteCommands       bool     `json:"enable_remote_commands"`
@@ -952,6 +953,8 @@ func main() {
 	noContainerWatchFlag := flag.Bool("no-container-watch", false, "")
 	logWatchFlag := flag.Bool("log-watch", false, "")
 	noLogWatchFlag := flag.Bool("no-log-watch", false, "")
+	observabilityFlag := flag.Bool("observability", false, "")
+	noObservabilityFlag := flag.Bool("no-observability", false, "")
 	disableCommandsFlag := flag.Bool("no-remote-commands", false, "")
 	enableCommandsFlag := flag.Bool("remote-commands", false, "")
 	allowExecFlag := flag.Bool("allow-exec-script", false, "")
@@ -1094,7 +1097,7 @@ func main() {
 			os.Exit(1)
 		}
 		config = cfg
-		if *securityEventsFlag || *noSecurityEventsFlag || *pkgMonitoringFlag || *noPkgMonitoringFlag || *disableCommandsFlag || *enableCommandsFlag || *allowExecFlag || *portWatchFlag || *noPortWatchFlag || *integrityFlag || *noIntegrityFlag || *kernelEventsFlag || *noKernelEventsFlag || *certWatchFlag || *noCertWatchFlag || *systemPostureFlag || *noSystemPostureFlag || *containerWatchFlag || *noContainerWatchFlag || *logWatchFlag || *noLogWatchFlag {
+		if *securityEventsFlag || *noSecurityEventsFlag || *pkgMonitoringFlag || *noPkgMonitoringFlag || *disableCommandsFlag || *enableCommandsFlag || *allowExecFlag || *portWatchFlag || *noPortWatchFlag || *integrityFlag || *noIntegrityFlag || *kernelEventsFlag || *noKernelEventsFlag || *certWatchFlag || *noCertWatchFlag || *systemPostureFlag || *noSystemPostureFlag || *containerWatchFlag || *noContainerWatchFlag || *logWatchFlag || *noLogWatchFlag || *observabilityFlag || *noObservabilityFlag {
 			if *securityEventsFlag {
 				config.SecurityEventsEnabled = true
 			}
@@ -1169,8 +1172,8 @@ func main() {
 			if err := saveConfig(config); err != nil {
 				fmt.Printf("Error saving config: %v\n", err)
 			}
-			fmt.Printf("[agent] addons: security-events=%v package-monitoring=%v port-watch=%v integrity-monitoring=%v kernel-events=%v cert-watch=%v system-posture=%v container-watch=%v log-watch=%v remote-commands=%v exec-script=%v read-only=%v\n",
-				config.SecurityEventsEnabled, config.PackageMonitoringEnabled, config.PortWatchEnabled, config.IntegrityMonitoringEnabled, config.KernelEventsEnabled, config.CertWatchEnabled, config.SystemPostureEnabled, config.ContainerWatchEnabled, config.LogWatchEnabled, remoteCommandsEnabled(&config), execScriptAllowed(&config), readOnlyMode(&config))
+			fmt.Printf("[agent] addons: security-events=%v package-monitoring=%v port-watch=%v integrity-monitoring=%v kernel-events=%v cert-watch=%v system-posture=%v container-watch=%v log-watch=%v observability=%v remote-commands=%v exec-script=%v read-only=%v\n",
+				config.SecurityEventsEnabled, config.PackageMonitoringEnabled, config.PortWatchEnabled, config.IntegrityMonitoringEnabled, config.KernelEventsEnabled, config.CertWatchEnabled, config.SystemPostureEnabled, config.ContainerWatchEnabled, config.LogWatchEnabled, observabilityEnabled(config), remoteCommandsEnabled(&config), execScriptAllowed(&config), readOnlyMode(&config))
 		}
 	}
 
@@ -1207,6 +1210,7 @@ func main() {
 
 	go startMonitorChecker(config.APIURL, config.Token)
 	go startInventoryReporter()
+	startObservability(config)
 
 	if config.LogWatchEnabled || envFlagEnabled("AGENT_LOG_WATCH") {
 		go startLogWatcher(config)
