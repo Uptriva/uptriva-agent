@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -8,10 +10,18 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type dbConnectSettings struct {
-	Driver string `json:"driver"`
+	Driver   string `json:"driver"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Database string `json:"database"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
 }
 
 func dbDefaultPort(driver string) string {
@@ -41,16 +51,31 @@ func checkDBConnect(target string, settings json.RawMessage) (string, int, strin
 	if h, _, err := net.SplitHostPort(host); err != nil || h == "" {
 		host = net.JoinHostPort(strings.Trim(host, "[]"), port)
 	}
+	if s.Host != "" {
+		hostPort := fmt.Sprintf("%d", s.Port)
+		if s.Port <= 0 {
+			hostPort = port
+		}
+		if h, _, err := net.SplitHostPort(s.Host); err == nil && h != "" {
+			host = s.Host
+		} else {
+			host = net.JoinHostPort(strings.Trim(s.Host, "[]"), hostPort)
+		}
+	}
 	start := time.Now()
 	var err error
 	var detail string
-	switch driver {
-	case "postgres":
-		detail, err = probePostgres(host)
-	case "mysql":
-		detail, err = probeMySQL(host)
-	case "redis":
-		detail, err = probeRedis(host)
+	if s.Username != "" || s.Password != "" {
+		detail, err = probeDBAuth(driver, host, s.Username, s.Password, s.Database)
+	} else {
+		switch driver {
+		case "postgres":
+			detail, err = probePostgres(host)
+		case "mysql":
+			detail, err = probeMySQL(host)
+		case "redis":
+			detail, err = probeRedis(host)
+		}
 	}
 	latency := int(time.Since(start).Milliseconds())
 	if err != nil {
@@ -164,4 +189,150 @@ func probeRedis(host string) (string, error) {
 		return "redis server responding (auth required)", nil
 	}
 	return "", fmt.Errorf("unexpected response — probably not redis")
+}
+
+func probeDBAuth(driver, host, username, password, database string) (string, error) {
+	switch driver {
+	case "postgres", "mysql":
+		return probeSQLAuth(driver, host, username, password, strings.TrimSpace(database))
+	case "redis":
+		return probeRedisAuth(host, strings.TrimSpace(username), password)
+	}
+	return "", fmt.Errorf("unsupported auth driver: %s", driver)
+}
+
+func dsnEscape(value string) string {
+	r := strings.NewReplacer("%", "%25", "@", "%40", ":", "%3a", "/", "%2f", "?", "%3f", "#", "%23", "&", "%26")
+	return r.Replace(value)
+}
+
+func sanitizeProbeError(err error) error {
+	msg := err.Error()
+	if len(msg) > 120 {
+		msg = msg[:120]
+	}
+	return fmt.Errorf("%s", msg)
+}
+
+func probeSQLAuth(driver, host, username, password, database string) (string, error) {
+	var dsn, queryDriver, versionQuery string
+	switch driver {
+	case "postgres":
+		queryDriver = "pgx"
+		if database == "" {
+			database = "postgres"
+		}
+		dsn = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=prefer&connect_timeout=8", dsnEscape(username), dsnEscape(password), host, database)
+		versionQuery = "SHOW server_version"
+	case "mysql":
+		queryDriver = "mysql"
+		dsn = fmt.Sprintf("%s:%s@tcp(%s)/%s?timeout=8s&readTimeout=8s&writeTimeout=8s", username, password, host, database)
+		versionQuery = "SELECT VERSION()"
+	default:
+		return "", fmt.Errorf("unsupported auth driver: %s", driver)
+	}
+
+	db, err := sql.Open(queryDriver, dsn)
+	if err != nil {
+		return "", fmt.Errorf("driver error: %v", err)
+	}
+	defer db.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		return "", fmt.Errorf("authentication failed: %v", sanitizeProbeError(err))
+	}
+	var one int
+	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+		return "", fmt.Errorf("query failed after login: %v", sanitizeProbeError(err))
+	}
+	var version string
+	_ = db.QueryRowContext(ctx, versionQuery).Scan(&version)
+	detail := fmt.Sprintf("authenticated as %s, query ok", username)
+	if version != "" {
+		if driver == "postgres" {
+			detail += ", postgresql v" + version
+		} else {
+			detail += ", mysql v" + version
+		}
+	}
+	return detail, nil
+}
+
+func probeRedisAuth(host, username, password string) (string, error) {
+	conn, err := dialTimeout(host)
+	if err != nil {
+		return "", fmt.Errorf("connect failed: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(8 * time.Second))
+
+	writeCmd := func(parts ...string) error {
+		var b strings.Builder
+		fmt.Fprintf(&b, "*%d\r\n", len(parts))
+		for _, part := range parts {
+			fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(part), part)
+		}
+		_, err := conn.Write([]byte(b.String()))
+		return err
+	}
+	readLine := func() (string, error) {
+		buf := make([]byte, 0, 128)
+		tmp := make([]byte, 1)
+		for len(buf) < 512 {
+			n, err := conn.Read(tmp)
+			if err != nil || n == 0 {
+				return "", fmt.Errorf("connection closed mid-response")
+			}
+			if tmp[0] == '\n' {
+				break
+			}
+			if tmp[0] != '\r' {
+				buf = append(buf, tmp[0])
+			}
+		}
+		return string(buf), nil
+	}
+
+	if password != "" {
+		var err error
+		if username != "" {
+			err = writeCmd("AUTH", username, password)
+		} else {
+			err = writeCmd("AUTH", password)
+		}
+		if err != nil {
+			return "", fmt.Errorf("auth write failed: %v", err)
+		}
+		line, err := readLine()
+		if err != nil {
+			return "", fmt.Errorf("no auth response")
+		}
+		if strings.HasPrefix(line, "-") {
+			return "", fmt.Errorf("authentication failed: %s", strings.TrimSpace(strings.TrimPrefix(line, "-")))
+		}
+		if !strings.HasPrefix(line, "+OK") {
+			return "", fmt.Errorf("unexpected auth response")
+		}
+	}
+
+	if err := writeCmd("PING"); err != nil {
+		return "", fmt.Errorf("ping write failed: %v", err)
+	}
+	line, err := readLine()
+	if err != nil {
+		return "", fmt.Errorf("no ping response")
+	}
+	if !strings.HasPrefix(line, "+PONG") {
+		return "", fmt.Errorf("unexpected ping response: %s", strings.TrimSpace(line))
+	}
+	if password != "" {
+		who := username
+		if who == "" {
+			who = "default"
+		}
+		return fmt.Sprintf("authenticated as %s, redis answering PING", who), nil
+	}
+	return "redis server answering PING", nil
 }

@@ -30,6 +30,11 @@ type AssignedMonitor struct {
 	ExpectedBody       *string         `json:"expected_body"`
 	LatencyThresholdMs *int            `json:"latency_threshold_ms"`
 	VerifySSL          *bool           `json:"verify_ssl"`
+	ConnectionHost     string          `json:"connection_host,omitempty"`
+	ConnectionPort     int             `json:"connection_port,omitempty"`
+	ConnectionUsername string          `json:"connection_username,omitempty"`
+	ConnectionPassword string          `json:"connection_password,omitempty"`
+	ConnectionDatabase string          `json:"connection_database,omitempty"`
 }
 
 type MonitorCheckResult struct {
@@ -1274,7 +1279,35 @@ func runConnectionCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 		status, latency, msg := checkKubernetes(monitor.Target, monitor.Settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
 	case "db_connect":
-		status, latency, msg := checkDBConnect(monitor.Target, monitor.Settings)
+		settings := monitor.Settings
+		if monitor.ConnectionHost != "" || monitor.ConnectionUsername != "" || monitor.ConnectionPassword != "" {
+			var merged map[string]interface{}
+			if len(settings) > 0 {
+				_ = json.Unmarshal(settings, &merged)
+			}
+			if merged == nil {
+				merged = map[string]interface{}{}
+			}
+			if monitor.ConnectionHost != "" {
+				merged["host"] = monitor.ConnectionHost
+			}
+			if monitor.ConnectionPort > 0 {
+				merged["port"] = monitor.ConnectionPort
+			}
+			if monitor.ConnectionUsername != "" {
+				merged["username"] = monitor.ConnectionUsername
+			}
+			if monitor.ConnectionPassword != "" {
+				merged["password"] = monitor.ConnectionPassword
+			}
+			if monitor.ConnectionDatabase != "" {
+				merged["database"] = monitor.ConnectionDatabase
+			}
+			if raw, err := json.Marshal(merged); err == nil {
+				settings = raw
+			}
+		}
+		status, latency, msg := checkDBConnect(monitor.Target, settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
 	case "swarm_service":
 		status, latency, msg := checkSwarmServiceConn(monitor.Target, monitor.Settings)
