@@ -66,6 +66,10 @@ type Config struct {
 	ContainerWatchEnabled      bool     `json:"container_watch_enabled"`
 	LogWatchEnabled            bool     `json:"log_watch_enabled"`
 	ObservabilityEnabled       bool     `json:"observability_enabled"`
+	KubeLogExcludeNamespaces   []string `json:"kube_log_exclude_namespaces"`
+	KubeLogExcludePods         []string `json:"kube_log_exclude_pods"`
+	KubeLogExcludeContainers   []string `json:"kube_log_exclude_containers"`
+	KubeLogExcludeMessages     []string `json:"kube_log_exclude_messages"`
 	WatchCerts                 []string `json:"watch_certs"`
 	DisableRemoteCommands      bool     `json:"disable_remote_commands"`
 	EnableRemoteCommands       bool     `json:"enable_remote_commands"`

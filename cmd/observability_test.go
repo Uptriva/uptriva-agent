@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -100,4 +101,95 @@ func TestParseKubeCPUMilliMicroCores(t *testing.T) {
 	if got := parseKubeCPUMilli("1000u"); got != 1 {
 		t.Fatalf("parseKubeCPUMilli micro cores = %v, want 1", got)
 	}
+}
+
+func TestKubeLogPatternMatch(t *testing.T) {
+	cases := []struct {
+		pattern string
+		value   string
+		want    bool
+	}{
+		{"shxrk-traefik-*", "shxrk-traefik-6b764b5df-fhx5r", true},
+		{"shxrk-traefik-*", "uptime-api-7d7b97785b-kdjsq", false},
+		{"kube-system", "kube-system", true},
+		{"kube-system", "kn-core", false},
+		{"*-api-*", "uptime-api-7d7b97785b-kdjsq", true},
+		{"uptime-api-7d7b97785b-kdjsq", "uptime-api-7d7b97785b-kdjsq", true},
+	}
+	for _, tc := range cases {
+		if got := kubeLogPatternMatch(tc.pattern, tc.value); got != tc.want {
+			t.Fatalf("kubeLogPatternMatch(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestKubeLogFilterStreamExcluded(t *testing.T) {
+	filter := &kubeLogFilter{
+		namespaces: []string{"kube-system"},
+		pods:       []string{"shxrk-traefik-*"},
+		containers: []string{"sidecar-*"},
+	}
+	if !filter.streamExcluded("kube-system", "coredns-abc", "coredns") {
+		t.Fatal("namespace exclusion did not match")
+	}
+	if !filter.streamExcluded("kn-core", "shxrk-traefik-abc-x", "traefik") {
+		t.Fatal("pod exclusion did not match")
+	}
+	if !filter.streamExcluded("kn-core", "website-abc", "sidecar-proxy") {
+		t.Fatal("container exclusion did not match")
+	}
+	if filter.streamExcluded("kn-core", "website-abc", "website") {
+		t.Fatal("unrelated stream was excluded")
+	}
+	var nilFilter *kubeLogFilter
+	if nilFilter.streamExcluded("kube-system", "x", "y") {
+		t.Fatal("nil filter must not exclude")
+	}
+}
+
+func TestKubeLogFilterMessageExcluded(t *testing.T) {
+	filter := &kubeLogFilter{messages: compileMustLocal(t, `\| 200 \|`)}
+	if !filter.messageExcluded(`13:43:05 | 200 | 115ms | 1.2.3.4 | GET /health`) {
+		t.Fatal("access log line was not excluded")
+	}
+	if filter.messageExcluded("database connection lost") {
+		t.Fatal("unrelated message was excluded")
+	}
+	var nilFilter *kubeLogFilter
+	if nilFilter.messageExcluded("anything") {
+		t.Fatal("nil filter must not exclude messages")
+	}
+}
+
+func TestLoadKubeLogFilterMergesConfigAndEnv(t *testing.T) {
+	t.Setenv("AGENT_KUBE_LOG_EXCLUDE_PODS", "env-pod-*, other")
+	t.Setenv("AGENT_KUBE_LOG_EXCLUDE_MESSAGES", "noise")
+	cfg := Config{KubeLogExcludePods: []string{"file-pod-*"}, KubeLogExcludeNamespaces: []string{"kube-system"}}
+	filter := loadKubeLogFilter(cfg)
+	if len(filter.pods) != 3 {
+		t.Fatalf("expected merged pod patterns, got %v", filter.pods)
+	}
+	if len(filter.namespaces) != 1 || len(filter.messages) != 1 {
+		t.Fatalf("unexpected filter state %+v", filter)
+	}
+	if !filter.active() {
+		t.Fatal("filter should be active")
+	}
+}
+
+func TestLoadKubeLogFilterSkipsInvalidRegex(t *testing.T) {
+	cfg := Config{KubeLogExcludeMessages: []string{"([invalid", "valid"}}
+	filter := loadKubeLogFilter(cfg)
+	if len(filter.messages) != 1 {
+		t.Fatalf("invalid regex should be skipped, got %d patterns", len(filter.messages))
+	}
+}
+
+func compileMustLocal(t *testing.T, pattern string) []*regexp.Regexp {
+	t.Helper()
+	compiled, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []*regexp.Regexp{compiled}
 }

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -243,7 +244,11 @@ func startObservability(cfg Config) {
 		}
 		if observabilityKubeLogsEnabled() {
 			if kubeClient != nil {
-				manager := newKubeLogManager(kubeClient, batcher, kubeLogMaxStreams())
+				filter := loadKubeLogFilter(cfg)
+				if filter.active() {
+					fmt.Printf("[observability] kubernetes log exclusions active: namespaces=%d pods=%d containers=%d messages=%d\n", len(filter.namespaces), len(filter.pods), len(filter.containers), len(filter.messages))
+				}
+				manager := newKubeLogManager(kubeClient, batcher, kubeLogMaxStreams(), filter)
 				go manager.run()
 			} else {
 				fmt.Printf("[observability] kubernetes log streaming disabled: kubernetes api client unavailable\n")
@@ -433,10 +438,18 @@ type kubeAPIClient struct {
 	client *http.Client
 }
 
+type kubeLogFilter struct {
+	namespaces []string
+	pods       []string
+	containers []string
+	messages   []*regexp.Regexp
+}
+
 type kubeLogManager struct {
 	client     *kubeAPIClient
 	batcher    *observabilityLogBatcher
 	maxStreams int
+	filter     *kubeLogFilter
 	mu         sync.Mutex
 	streams    map[string]*kubeLogStream
 }
@@ -602,8 +615,84 @@ func (c *kubeAPIClient) getJSON(ctx context.Context, path string, target interfa
 	return json.NewDecoder(resp.Body).Decode(target)
 }
 
-func newKubeLogManager(client *kubeAPIClient, batcher *observabilityLogBatcher, maxStreams int) *kubeLogManager {
-	return &kubeLogManager{client: client, batcher: batcher, maxStreams: maxStreams, streams: map[string]*kubeLogStream{}}
+func splitFilterEnv(value string) []string {
+	out := []string{}
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func mergeFilterValues(fileValues []string, envName string) []string {
+	out := append([]string{}, fileValues...)
+	out = append(out, splitFilterEnv(os.Getenv(envName))...)
+	return out
+}
+
+func loadKubeLogFilter(cfg Config) *kubeLogFilter {
+	filter := &kubeLogFilter{
+		namespaces: mergeFilterValues(cfg.KubeLogExcludeNamespaces, "AGENT_KUBE_LOG_EXCLUDE_NAMESPACES"),
+		pods:       mergeFilterValues(cfg.KubeLogExcludePods, "AGENT_KUBE_LOG_EXCLUDE_PODS"),
+		containers: mergeFilterValues(cfg.KubeLogExcludeContainers, "AGENT_KUBE_LOG_EXCLUDE_CONTAINERS"),
+	}
+	for _, pattern := range mergeFilterValues(cfg.KubeLogExcludeMessages, "AGENT_KUBE_LOG_EXCLUDE_MESSAGES") {
+		compiled, err := regexp.Compile(pattern)
+		if err != nil {
+			fmt.Printf("[observability] ignoring invalid message exclusion pattern %q: %v\n", pattern, err)
+			continue
+		}
+		filter.messages = append(filter.messages, compiled)
+	}
+	return filter
+}
+
+func kubeLogPatternMatch(pattern, value string) bool {
+	if pattern == value {
+		return true
+	}
+	matched, err := path.Match(pattern, value)
+	return err == nil && matched
+}
+
+func kubeLogAnyPatternMatch(patterns []string, value string) bool {
+	for _, pattern := range patterns {
+		if kubeLogPatternMatch(pattern, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *kubeLogFilter) streamExcluded(namespace, pod, container string) bool {
+	if f == nil {
+		return false
+	}
+	return kubeLogAnyPatternMatch(f.namespaces, namespace) ||
+		kubeLogAnyPatternMatch(f.pods, pod) ||
+		kubeLogAnyPatternMatch(f.containers, container)
+}
+
+func (f *kubeLogFilter) messageExcluded(message string) bool {
+	if f == nil {
+		return false
+	}
+	for _, pattern := range f.messages {
+		if pattern.MatchString(message) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *kubeLogFilter) active() bool {
+	return f != nil && (len(f.namespaces) > 0 || len(f.pods) > 0 || len(f.containers) > 0 || len(f.messages) > 0)
+}
+
+func newKubeLogManager(client *kubeAPIClient, batcher *observabilityLogBatcher, maxStreams int, filter *kubeLogFilter) *kubeLogManager {
+	return &kubeLogManager{client: client, batcher: batcher, maxStreams: maxStreams, filter: filter, streams: map[string]*kubeLogStream{}}
 }
 
 func kubeLogStreamKey(namespace, pod, container string) string {
@@ -662,6 +751,9 @@ func (m *kubeLogManager) reconcile() {
 			continue
 		}
 		for _, container := range pod.Containers {
+			if m.filter.streamExcluded(pod.Namespace, pod.Name, container) {
+				continue
+			}
 			desired[kubeLogStreamKey(pod.Namespace, pod.Name, container)] = pod
 		}
 	}
@@ -735,6 +827,9 @@ func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStr
 			}
 			if ts.After(since) {
 				since = ts
+			}
+			if m.filter.messageExcluded(message) {
+				return
 			}
 			m.batcher.enqueue(observabilityLogEntry{
 				EventID:   observabilityEventID("kubernetes", pod.UID, container, ts.Format(time.RFC3339Nano), message),
