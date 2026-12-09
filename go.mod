@@ -6,6 +6,7 @@ require (
 	github.com/pkg/sftp v1.13.11
 	github.com/shirou/gopsutil/v3 v3.24.4
 	golang.org/x/crypto v0.58.0
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

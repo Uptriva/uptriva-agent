@@ -233,13 +233,23 @@ func startObservability(cfg Config) {
 		go streamHostLogs(batcher)
 	}
 	kubeconfig := findAgentKubeconfig()
-	if kubeconfig != "" && lookPathBin("kubectl") {
+	if kubeconfig != "" {
+		kubeClient, kubeClientErr := loadKubeAPIClient(kubeconfig)
+		if kubeClientErr != nil {
+			fmt.Printf("[observability] kubernetes api client unavailable: %v
+", kubeClientErr)
+		}
 		if observabilityKubeMetricsEnabled() {
-			go streamKubeMetrics(cfg, kubeconfig)
+			go streamKubeMetrics(cfg, kubeconfig, kubeClient)
 		}
 		if observabilityKubeLogsEnabled() {
-			manager := newKubeLogManager(kubeconfig, batcher, kubeLogMaxStreams())
-			go manager.run()
+			if kubeClient != nil {
+				manager := newKubeLogManager(kubeClient, batcher, kubeLogMaxStreams())
+				go manager.run()
+			} else {
+				fmt.Printf("[observability] kubernetes log streaming disabled: kubernetes api client unavailable
+")
+			}
 		}
 	}
 	fmt.Printf("[observability] enabled host_logs=%v kubernetes=%v\n", observabilityHostLogsEnabled(), kubeconfig != "")
@@ -594,21 +604,17 @@ func (c *kubeAPIClient) getJSON(ctx context.Context, path string, target interfa
 	return json.NewDecoder(resp.Body).Decode(target)
 }
 
-func newKubeLogManager(kubeconfig string, batcher *observabilityLogBatcher, maxStreams int) *kubeLogManager {
-	return &kubeLogManager{kubeconfig: kubeconfig, batcher: batcher, maxStreams: maxStreams, streams: map[string]*kubeLogStream{}}
+func newKubeLogManager(client *kubeAPIClient, batcher *observabilityLogBatcher, maxStreams int) *kubeLogManager {
+	return &kubeLogManager{client: client, batcher: batcher, maxStreams: maxStreams, streams: map[string]*kubeLogStream{}}
 }
 
 func kubeLogStreamKey(namespace, pod, container string) string {
 	return namespace + "/" + pod + "/" + container
 }
 
-func listKubeLogPods(kubeconfig string) []kubePodListItem {
+func listKubeLogPods(client *kubeAPIClient) []kubePodListItem {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "get", "pods", "-A", "-o", "json").CombinedOutput()
-	if err != nil {
-		return nil
-	}
 	var list struct {
 		Items []struct {
 			Metadata struct {
@@ -627,7 +633,7 @@ func listKubeLogPods(kubeconfig string) []kubePodListItem {
 			} `json:"status"`
 		} `json:"items"`
 	}
-	if json.Unmarshal(out, &list) != nil {
+	if err := client.getJSON(ctx, "/api/v1/pods", &list); err != nil {
 		return nil
 	}
 	pods := []kubePodListItem{}
@@ -651,7 +657,7 @@ func (m *kubeLogManager) run() {
 }
 
 func (m *kubeLogManager) reconcile() {
-	pods := listKubeLogPods(m.kubeconfig)
+	pods := listKubeLogPods(m.client)
 	desired := map[string]kubePodListItem{}
 	for _, pod := range pods {
 		if pod.Phase != "Running" {
@@ -696,6 +702,26 @@ func parseKubeTimestampLine(line string) (time.Time, string) {
 	return ts.UTC(), strings.TrimPrefix(line[idx+1:], " ")
 }
 
+func (c *kubeAPIClient) streamContainerLog(ctx context.Context, pod kubePodListItem, container string, since time.Time, handle func(string)) error {
+	query := url.Values{}
+	query.Set("container", container)
+	query.Set("follow", "true")
+	query.Set("timestamps", "true")
+	query.Set("sinceTime", since.UTC().Format(time.RFC3339Nano))
+	path := "/api/v1/namespaces/" + url.PathEscape(pod.Namespace) + "/pods/" + url.PathEscape(pod.Name) + "/log"
+	resp, err := c.doRequest(ctx, path, query)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 1024), 256*1024)
+	for scanner.Scan() {
+		handle(scanner.Text())
+	}
+	return scanner.Err()
+}
+
 func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStream, pod kubePodListItem, container string) {
 	since := time.Now().UTC().Add(-2 * time.Minute)
 	for {
@@ -704,23 +730,10 @@ func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStr
 			return
 		default:
 		}
-		args := []string{"--kubeconfig", m.kubeconfig, "logs", "-n", pod.Namespace, pod.Name, "-c", container, "--follow", "--timestamps", "--since-time", since.Format(time.RFC3339Nano)}
-		cmd := exec.CommandContext(ctx, "kubectl", args...)
-		stdout, err := cmd.StdoutPipe()
-		if err == nil {
-			cmd.Stderr = io.Discard
-			err = cmd.Start()
-		}
-		if err != nil {
-			time.Sleep(10 * time.Second)
-			continue
-		}
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 1024), 256*1024)
-		for scanner.Scan() {
-			ts, message := parseKubeTimestampLine(scanner.Text())
+		_ = m.client.streamContainerLog(ctx, pod, container, since, func(line string) {
+			ts, message := parseKubeTimestampLine(line)
 			if message == "" {
-				continue
+				return
 			}
 			if ts.After(since) {
 				since = ts
@@ -735,8 +748,7 @@ func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStr
 				Severity:  "info",
 				Message:   message,
 			})
-		}
-		_ = cmd.Wait()
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -747,10 +759,10 @@ func (m *kubeLogManager) streamContainer(ctx context.Context, stream *kubeLogStr
 	}
 }
 
-func streamKubeMetrics(cfg Config, kubeconfig string) {
+func streamKubeMetrics(cfg Config, kubeconfig string, client *kubeAPIClient) {
 	failures := 0
 	for {
-		samples, err := collectKubePodMetrics(kubeconfig)
+		samples, err := collectKubePodMetrics(kubeconfig, client)
 		if err != nil {
 			failures++
 			if failures == 1 || failures%20 == 0 {
@@ -768,7 +780,61 @@ func streamKubeMetrics(cfg Config, kubeconfig string) {
 	}
 }
 
-func collectKubePodMetrics(kubeconfig string) ([]kubePodMetricSample, error) {
+func collectKubePodMetrics(kubeconfig string, client *kubeAPIClient) ([]kubePodMetricSample, error) {
+	if client != nil {
+		samples, err := collectKubePodMetricsAPI(client)
+		if err == nil {
+			return samples, nil
+		}
+		if !lookPathBin("kubectl") {
+			return nil, err
+		}
+	}
+	return collectKubePodMetricsKubectl(kubeconfig)
+}
+
+func collectKubePodMetricsAPI(client *kubeAPIClient) ([]kubePodMetricSample, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			Containers []struct {
+				Name  string `json:"name"`
+				Usage struct {
+					CPU    string `json:"cpu"`
+					Memory string `json:"memory"`
+				} `json:"usage"`
+			} `json:"containers"`
+		} `json:"items"`
+	}
+	if err := client.getJSON(ctx, "/apis/metrics.k8s.io/v1beta1/pods", &list); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	samples := []kubePodMetricSample{}
+	for _, item := range list.Items {
+		for _, container := range item.Containers {
+			if container.Name == "" {
+				continue
+			}
+			samples = append(samples, kubePodMetricSample{
+				Ts:          now,
+				Namespace:   item.Metadata.Namespace,
+				Pod:         item.Metadata.Name,
+				Container:   container.Name,
+				CPUMilli:    parseKubeCPUMilli(container.Usage.CPU),
+				MemoryBytes: parseKubeMemoryBytes(container.Usage.Memory),
+			})
+		}
+	}
+	return samples, nil
+}
+
+func collectKubePodMetricsKubectl(kubeconfig string) ([]kubePodMetricSample, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", kubeconfig, "top", "pods", "-A", "--containers", "--no-headers").CombinedOutput()
