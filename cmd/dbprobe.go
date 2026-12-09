@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -32,6 +33,12 @@ func dbDefaultPort(driver string) string {
 		return "3306"
 	case "redis":
 		return "6379"
+	case "mongodb":
+		return "27017"
+	case "clickhouse":
+		return "8123"
+	case "rabbitmq":
+		return "5672"
 	}
 	return ""
 }
@@ -75,6 +82,12 @@ func checkDBConnect(target string, settings json.RawMessage) (string, int, strin
 			detail, err = probeMySQL(host)
 		case "redis":
 			detail, err = probeRedis(host)
+		case "mongodb":
+			detail, err = probeMongo(host)
+		case "clickhouse":
+			detail, err = probeClickHouse(host, "", "")
+		case "rabbitmq":
+			detail, err = probeAMQP(host)
 		}
 	}
 	latency := int(time.Since(start).Milliseconds())
@@ -197,6 +210,10 @@ func probeDBAuth(driver, host, username, password, database string) (string, err
 		return probeSQLAuth(driver, host, username, password, strings.TrimSpace(database))
 	case "redis":
 		return probeRedisAuth(host, strings.TrimSpace(username), password)
+	case "clickhouse":
+		return probeClickHouse(host, strings.TrimSpace(username), password)
+	case "mongodb", "rabbitmq":
+		return probeDBHandshakeFallback(driver, host)
 	}
 	return "", fmt.Errorf("unsupported auth driver: %s", driver)
 }
@@ -335,4 +352,113 @@ func probeRedisAuth(host, username, password string) (string, error) {
 		return fmt.Sprintf("authenticated as %s, redis answering PING", who), nil
 	}
 	return "redis server answering PING", nil
+}
+
+func probeDBHandshakeFallback(driver, host string) (string, error) {
+	if driver == "mongodb" {
+		return probeMongo(host)
+	}
+	return probeAMQP(host)
+}
+
+func probeAMQP(host string) (string, error) {
+	conn, err := dialTimeout(host)
+	if err != nil {
+		return "", fmt.Errorf("connect failed: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := conn.Write([]byte("AMQP\x00\x00\x09\x01")); err != nil {
+		return "", fmt.Errorf("protocol header write failed")
+	}
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		return "", fmt.Errorf("no AMQP frame in response")
+	}
+	if buf[0] != 0x01 {
+		return "", fmt.Errorf("unexpected response byte 0x%02x (not an AMQP frame)", buf[0])
+	}
+	class := int(buf[3])<<8 | int(buf[4])
+	method := int(buf[5])<<8 | int(buf[6])
+	if class == 10 && method == 10 {
+		return "AMQP broker responded with connection.start", nil
+	}
+	return fmt.Sprintf("AMQP frame received (class %d method %d)", class, method), nil
+}
+
+func mongoHelloDoc() []byte {
+	body := []byte{0x10}
+	body = append(body, []byte("hello")...)
+	body = append(body, 0x00, 0x01, 0x00, 0x00, 0x00)
+	body = append(body, 0x02)
+	body = append(body, []byte("$db")...)
+	body = append(body, 0x00, 0x06, 0x00, 0x00, 0x00)
+	body = append(body, []byte("admin")...)
+	body = append(body, 0x00, 0x00)
+	doc := make([]byte, 4)
+	binary.LittleEndian.PutUint32(doc, uint32(len(body)+5))
+	return append(doc, body...)
+}
+
+func probeMongo(host string) (string, error) {
+	conn, err := dialTimeout(host)
+	if err != nil {
+		return "", fmt.Errorf("connect failed: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(8 * time.Second))
+	doc := mongoHelloDoc()
+	msgLen := 21 + len(doc)
+	msg := make([]byte, 16)
+	binary.LittleEndian.PutUint32(msg[0:4], uint32(msgLen))
+	binary.LittleEndian.PutUint32(msg[4:8], 1)
+	binary.LittleEndian.PutUint32(msg[12:16], 2013)
+	msg = append(msg, 0x00)
+	section := make([]byte, 4)
+	binary.LittleEndian.PutUint32(section, uint32(len(doc)+4))
+	msg = append(msg, append(section, doc...)...)
+	if _, err := conn.Write(msg); err != nil {
+		return "", fmt.Errorf("hello write failed: %v", err)
+	}
+	head := make([]byte, 16)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return "", fmt.Errorf("no response — not a mongodb server")
+	}
+	respLen := int(binary.LittleEndian.Uint32(head[0:4]))
+	opcode := binary.LittleEndian.Uint32(head[12:16])
+	if respLen < 16 || respLen > 1<<20 {
+		return "", fmt.Errorf("invalid response length — probably not mongodb")
+	}
+	if opcode == 2013 {
+		return "mongodb server answered hello", nil
+	}
+	return "", fmt.Errorf("unexpected opcode %d — probably not mongodb", opcode)
+}
+
+func probeClickHouse(host, username, password string) (string, error) {
+	url := "http://" + host + "/?query=SELECT%201"
+	if username != "" {
+		url = "http://" + host + "/?user=" + username + "&password=" + password + "&query=SELECT%201"
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return "", fmt.Errorf("connect failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 400))
+	if resp.StatusCode == http.StatusOK && strings.TrimSpace(string(body)) == "1" {
+		if username != "" {
+			return fmt.Sprintf("authenticated as %s, clickhouse answering SELECT 1", username), nil
+		}
+		return "clickhouse answering SELECT 1 over http", nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", fmt.Errorf("authentication failed (http %d)", resp.StatusCode)
+	}
+	snippet := strings.TrimSpace(string(body))
+	if len(snippet) > 80 {
+		snippet = snippet[:80]
+	}
+	return "", fmt.Errorf("unexpected http %d: %s", resp.StatusCode, snippet)
 }
