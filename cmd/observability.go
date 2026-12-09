@@ -236,8 +236,7 @@ func startObservability(cfg Config) {
 	if kubeconfig != "" {
 		kubeClient, kubeClientErr := loadKubeAPIClient(kubeconfig)
 		if kubeClientErr != nil {
-			fmt.Printf("[observability] kubernetes api client unavailable: %v
-", kubeClientErr)
+			fmt.Printf("[observability] kubernetes api client unavailable: %v\n", kubeClientErr)
 		}
 		if observabilityKubeMetricsEnabled() {
 			go streamKubeMetrics(cfg, kubeconfig, kubeClient)
@@ -247,8 +246,7 @@ func startObservability(cfg Config) {
 				manager := newKubeLogManager(kubeClient, batcher, kubeLogMaxStreams())
 				go manager.run()
 			} else {
-				fmt.Printf("[observability] kubernetes log streaming disabled: kubernetes api client unavailable
-")
+				fmt.Printf("[observability] kubernetes log streaming disabled: kubernetes api client unavailable\n")
 			}
 		}
 	}
@@ -894,6 +892,10 @@ func parseKubeCPUMilli(value string) float64 {
 	if strings.HasSuffix(value, "n") {
 		v, _ := strconv.ParseFloat(strings.TrimSuffix(value, "n"), 64)
 		return v / 1000000
+	}
+	if strings.HasSuffix(value, "u") {
+		v, _ := strconv.ParseFloat(strings.TrimSuffix(value, "u"), 64)
+		return v / 1000
 	}
 	v, _ := strconv.ParseFloat(value, 64)
 	return v * 1000

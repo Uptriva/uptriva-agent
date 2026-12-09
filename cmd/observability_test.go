@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,5 +57,47 @@ func TestCleanObservabilityMessageRedactsSecrets(t *testing.T) {
 	got := cleanObservabilityMessage(input)
 	if strings.Contains(got, "verysecret") || strings.Contains(got, "hunter2") || strings.Contains(got, "xyz") {
 		t.Fatalf("secret material remained in %q", got)
+	}
+}
+
+func TestLoadKubeAPIClientTokenConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	content := `apiVersion: v1
+kind: Config
+current-context: test
+clusters:
+- name: test
+  cluster:
+    server: https://kubernetes.example:6443
+    insecure-skip-tls-verify: true
+contexts:
+- name: test
+  context:
+    cluster: test
+    user: test
+users:
+- name: test
+  user:
+    token: test-token
+`
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := loadKubeAPIClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.server != "https://kubernetes.example:6443" {
+		t.Fatalf("unexpected server %q", client.server)
+	}
+	if client.token != "test-token" {
+		t.Fatalf("token was not loaded")
+	}
+}
+
+func TestParseKubeCPUMilliMicroCores(t *testing.T) {
+	if got := parseKubeCPUMilli("1000u"); got != 1 {
+		t.Fatalf("parseKubeCPUMilli micro cores = %v, want 1", got)
 	}
 }
