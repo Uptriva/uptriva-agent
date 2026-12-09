@@ -386,20 +386,6 @@ func probeAMQP(host string) (string, error) {
 	return fmt.Sprintf("AMQP frame received (class %d method %d)", class, method), nil
 }
 
-func mongoHelloDoc() []byte {
-	body := []byte{0x10}
-	body = append(body, []byte("hello")...)
-	body = append(body, 0x00, 0x01, 0x00, 0x00, 0x00)
-	body = append(body, 0x02)
-	body = append(body, []byte("$db")...)
-	body = append(body, 0x00, 0x06, 0x00, 0x00, 0x00)
-	body = append(body, []byte("admin")...)
-	body = append(body, 0x00, 0x00)
-	doc := make([]byte, 4)
-	binary.LittleEndian.PutUint32(doc, uint32(len(body)+5))
-	return append(doc, body...)
-}
-
 func probeMongo(host string) (string, error) {
 	conn, err := dialTimeout(host)
 	if err != nil {
@@ -407,16 +393,25 @@ func probeMongo(host string) (string, error) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(8 * time.Second))
-	doc := mongoHelloDoc()
-	msgLen := 21 + len(doc)
+	elem := []byte{0x10}
+	elem = append(elem, []byte("hello")...)
+	elem = append(elem, 0x00, 0x01, 0x00, 0x00, 0x00)
+	elem = append(elem, 0x00)
+	doc := make([]byte, 4)
+	binary.LittleEndian.PutUint32(doc, uint32(len(elem)+4))
+	doc = append(doc, elem...)
+	ns := []byte("admin.$cmd")
+	msgLen := 16 + 4 + len(ns) + 1 + 4 + 4 + len(doc)
 	msg := make([]byte, 16)
 	binary.LittleEndian.PutUint32(msg[0:4], uint32(msgLen))
 	binary.LittleEndian.PutUint32(msg[4:8], 1)
-	binary.LittleEndian.PutUint32(msg[12:16], 2013)
+	binary.LittleEndian.PutUint32(msg[12:16], 2004)
+	msg = append(msg, 0x00, 0x00, 0x00, 0x00)
+	msg = append(msg, ns...)
 	msg = append(msg, 0x00)
-	section := make([]byte, 4)
-	binary.LittleEndian.PutUint32(section, uint32(len(doc)+4))
-	msg = append(msg, append(section, doc...)...)
+	msg = append(msg, 0x00, 0x00, 0x00, 0x00)
+	msg = append(msg, 0xff, 0xff, 0xff, 0xff)
+	msg = append(msg, doc...)
 	if _, err := conn.Write(msg); err != nil {
 		return "", fmt.Errorf("hello write failed: %v", err)
 	}
@@ -426,10 +421,10 @@ func probeMongo(host string) (string, error) {
 	}
 	respLen := int(binary.LittleEndian.Uint32(head[0:4]))
 	opcode := binary.LittleEndian.Uint32(head[12:16])
-	if respLen < 16 || respLen > 1<<20 {
+	if respLen < 16 || respLen > 1<<22 {
 		return "", fmt.Errorf("invalid response length — probably not mongodb")
 	}
-	if opcode == 2013 {
+	if opcode == 1 {
 		return "mongodb server answered hello", nil
 	}
 	return "", fmt.Errorf("unexpected opcode %d — probably not mongodb", opcode)
