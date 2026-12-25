@@ -76,6 +76,9 @@ type Config struct {
 	AllowExecScript            bool     `json:"allow_exec_script"`
 	AllowSystemCommands        bool     `json:"allow_system_commands"`
 	ReadOnlyMode               bool     `json:"read_only"`
+	ConnectorsEnabled          bool     `json:"connectors_enabled"`
+	AllowPublicConnectors      bool     `json:"allow_public_connectors"`
+	Connectors                 map[string]ConnectorConfig `json:"connectors,omitempty"`
 }
 
 func readOnlyMode(c *Config) bool {
@@ -95,6 +98,17 @@ func execScriptAllowed(c *Config) bool {
 
 func systemCommandsAllowed(c *Config) bool {
 	return c.AllowSystemCommands || envFlagEnabled("AGENT_ALLOW_SYSTEM_CMDS")
+}
+
+func connectorsEnabled(c *Config) bool {
+	if envFlagEnabled("AGENT_NO_CONNECTORS") {
+		return false
+	}
+	return c.ConnectorsEnabled || envFlagEnabled("AGENT_CONNECTORS")
+}
+
+func publicConnectorsAllowed(c *Config) bool {
+	return c.AllowPublicConnectors || envFlagEnabled("AGENT_ALLOW_PUBLIC_CONNECTORS")
 }
 
 func envFlagEnabled(name string) bool {
@@ -962,9 +976,24 @@ func main() {
 	disableCommandsFlag := flag.Bool("no-remote-commands", false, "")
 	enableCommandsFlag := flag.Bool("remote-commands", false, "")
 	allowExecFlag := flag.Bool("allow-exec-script", false, "")
+	connectorsFlag := flag.Bool("connectors", false, "")
+	noConnectorsFlag := flag.Bool("no-connectors", false, "")
+	publicConnectorsFlag := flag.Bool("allow-public-connectors", false, "")
 	readOnlyFlag := flag.Bool("read-only", false, "")
 	noReadOnlyFlag := flag.Bool("no-read-only", false, "")
+	apiURLFlag := flag.String("api-url", "", "")
 	flag.Parse()
+
+	if v := strings.TrimSpace(os.Getenv("AGENT_API_URL")); v != "" && *apiURLFlag == "" {
+		*apiURLFlag = v
+	}
+	if *apiURLFlag != "" {
+		base := strings.TrimRight(strings.TrimSpace(*apiURLFlag), "/")
+		if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			base = "https://" + base
+		}
+		apiBaseURLs = []string{base}
+	}
 
 	switch flag.Arg(0) {
 	case "update":
@@ -1087,6 +1116,30 @@ func main() {
 		}
 		config.SecurityEventsEnabled = *securityEventsFlag
 		config.PackageMonitoringEnabled = *pkgMonitoringFlag
+		if *enableCommandsFlag {
+			config.EnableRemoteCommands = true
+		}
+		if *disableCommandsFlag {
+			config.DisableRemoteCommands = true
+		}
+		if *allowExecFlag {
+			config.AllowExecScript = true
+		}
+		if *connectorsFlag {
+			config.ConnectorsEnabled = true
+		}
+		if *noConnectorsFlag {
+			config.ConnectorsEnabled = false
+		}
+		if *publicConnectorsFlag {
+			config.AllowPublicConnectors = true
+		}
+		if *readOnlyFlag {
+			config.ReadOnlyMode = true
+		}
+		if *noReadOnlyFlag {
+			config.ReadOnlyMode = false
+		}
 
 		if err := saveConfig(config); err != nil {
 			fmt.Printf("Error saving config: %v\n", err)
@@ -1101,7 +1154,10 @@ func main() {
 			os.Exit(1)
 		}
 		config = cfg
-		if *securityEventsFlag || *noSecurityEventsFlag || *pkgMonitoringFlag || *noPkgMonitoringFlag || *disableCommandsFlag || *enableCommandsFlag || *allowExecFlag || *portWatchFlag || *noPortWatchFlag || *integrityFlag || *noIntegrityFlag || *kernelEventsFlag || *noKernelEventsFlag || *certWatchFlag || *noCertWatchFlag || *systemPostureFlag || *noSystemPostureFlag || *containerWatchFlag || *noContainerWatchFlag || *logWatchFlag || *noLogWatchFlag || *observabilityFlag || *noObservabilityFlag {
+		if stored := strings.TrimRight(strings.TrimSpace(config.APIURL), "/"); stored != "" && stored != DefaultAPIURL && stored != LegacyAPIURL {
+			apiBaseURLs = []string{stored}
+		}
+		if *securityEventsFlag || *noSecurityEventsFlag || *pkgMonitoringFlag || *noPkgMonitoringFlag || *disableCommandsFlag || *enableCommandsFlag || *allowExecFlag || *connectorsFlag || *noConnectorsFlag || *publicConnectorsFlag || *portWatchFlag || *noPortWatchFlag || *integrityFlag || *noIntegrityFlag || *kernelEventsFlag || *noKernelEventsFlag || *certWatchFlag || *noCertWatchFlag || *systemPostureFlag || *noSystemPostureFlag || *containerWatchFlag || *noContainerWatchFlag || *logWatchFlag || *noLogWatchFlag || *observabilityFlag || *noObservabilityFlag {
 			if *securityEventsFlag {
 				config.SecurityEventsEnabled = true
 			}
@@ -1167,6 +1223,15 @@ func main() {
 			if *allowExecFlag {
 				config.AllowExecScript = true
 			}
+			if *connectorsFlag {
+				config.ConnectorsEnabled = true
+			}
+			if *noConnectorsFlag {
+				config.ConnectorsEnabled = false
+			}
+			if *publicConnectorsFlag {
+				config.AllowPublicConnectors = true
+			}
 			if *readOnlyFlag {
 				config.ReadOnlyMode = true
 			}
@@ -1176,8 +1241,8 @@ func main() {
 			if err := saveConfig(config); err != nil {
 				fmt.Printf("Error saving config: %v\n", err)
 			}
-			fmt.Printf("[agent] addons: security-events=%v package-monitoring=%v port-watch=%v integrity-monitoring=%v kernel-events=%v cert-watch=%v system-posture=%v container-watch=%v log-watch=%v observability=%v remote-commands=%v exec-script=%v read-only=%v\n",
-				config.SecurityEventsEnabled, config.PackageMonitoringEnabled, config.PortWatchEnabled, config.IntegrityMonitoringEnabled, config.KernelEventsEnabled, config.CertWatchEnabled, config.SystemPostureEnabled, config.ContainerWatchEnabled, config.LogWatchEnabled, observabilityEnabled(config), remoteCommandsEnabled(&config), execScriptAllowed(&config), readOnlyMode(&config))
+			fmt.Printf("[agent] addons: security-events=%v package-monitoring=%v port-watch=%v integrity-monitoring=%v kernel-events=%v cert-watch=%v system-posture=%v container-watch=%v log-watch=%v observability=%v remote-commands=%v exec-script=%v connectors=%v public-connectors=%v read-only=%v\n",
+				config.SecurityEventsEnabled, config.PackageMonitoringEnabled, config.PortWatchEnabled, config.IntegrityMonitoringEnabled, config.KernelEventsEnabled, config.CertWatchEnabled, config.SystemPostureEnabled, config.ContainerWatchEnabled, config.LogWatchEnabled, observabilityEnabled(config), remoteCommandsEnabled(&config), execScriptAllowed(&config), connectorsEnabled(&config), publicConnectorsAllowed(&config), readOnlyMode(&config))
 		}
 	}
 
@@ -1212,8 +1277,8 @@ func main() {
 		fmt.Println("[agent] auto-update disabled")
 	}
 
-	go startMonitorChecker(config.APIURL, config.Token)
-	go startInventoryReporter()
+	go startMonitorChecker(config.APIURL, config.Token, &config)
+	go startInventoryReporter(&config)
 	startObservability(config)
 
 	if config.LogWatchEnabled || envFlagEnabled("AGENT_LOG_WATCH") {
@@ -1311,7 +1376,7 @@ func main() {
 			wantInventory := resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.Header.Get("X-Want-Inventory") == "1"
 			resp.Body.Close()
 			if wantInventory {
-				go forceInventoryNow()
+				go forceInventoryNow(&config)
 			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				confirmUpdate()

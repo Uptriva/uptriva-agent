@@ -35,6 +35,7 @@ type AssignedMonitor struct {
 	ConnectionUsername string          `json:"connection_username,omitempty"`
 	ConnectionPassword string          `json:"connection_password,omitempty"`
 	ConnectionDatabase string          `json:"connection_database,omitempty"`
+	ConnectionID       string          `json:"connection_id,omitempty"`
 }
 
 type MonitorCheckResult struct {
@@ -572,6 +573,7 @@ type infraSettings struct {
 	MinReady           int    `json:"min_ready"`
 	Kubeconfig         string `json:"kubeconfig"`
 	CollectLogs        bool   `json:"collect_logs"`
+	IfName             string `json:"if_name"`
 }
 
 func checkContainerRuntime(binary, target string, settings json.RawMessage) (string, int, string) {
@@ -1258,9 +1260,25 @@ type connectionCheckSettings struct {
 	Runtime string `json:"runtime"`
 }
 
-func runConnectionCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
+func runConnectionCheck(monitor AssignedMonitor, cfg *Config) (MonitorCheckResult, bool) {
 	var cs connectionCheckSettings
 	json.Unmarshal(monitor.Settings, &cs)
+	var s infraSettings
+	json.Unmarshal(monitor.Settings, &s)
+	connID := monitor.ConnectionID
+	connFor := func(kind string) *ConnectorConfig {
+		return findConnector(cfg, connID, kind)
+	}
+	connReady := func(kind string) (*ConnectorConfig, string) {
+		conn := connFor(kind)
+		if conn == nil {
+			return nil, kind + " connector config not delivered to agent"
+		}
+		if blocked := connectorBlockedReason(cfg, *conn); blocked != "" {
+			return nil, blocked
+		}
+		return conn, ""
+	}
 	switch cs.Check {
 	case "container_state":
 		runtime := strings.TrimSpace(cs.Runtime)
@@ -1312,6 +1330,90 @@ func runConnectionCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 	case "swarm_service":
 		status, latency, msg := checkSwarmServiceConn(monitor.Target, monitor.Settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "pve_node_state":
+		conn, blocked := connReady("proxmox")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkPVENodeState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "pve_guest_state":
+		conn, blocked := connReady("proxmox")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkPVEGuestState(*conn, monitor.Target, s)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "pve_backup_state":
+		conn, blocked := connReady("proxmox")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkPVEBackupState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "vmware_host_state":
+		conn, blocked := connReady("vmware")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkVMwareHostState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "vmware_vm_state":
+		conn, blocked := connReady("vmware")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkVMwareVMState(*conn, monitor.Target, s)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "vmware_datastore_state":
+		conn, blocked := connReady("vmware")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkVMwareDatastoreState(*conn, monitor.Target, s)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "ceph_health":
+		conn, blocked := connReady("ceph")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkCephHealth(*conn)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "ceph_osd_state":
+		conn, blocked := connReady("ceph")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkCephOSDState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "ceph_pool_state":
+		conn, blocked := connReady("ceph")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkCephPoolState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "ceph_mon_state":
+		conn, blocked := connReady("ceph")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkCephMonState(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "snmp_device":
+		conn, blocked := connReady("snmp")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkSNMPDevice(*conn, monitor.Target)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
+	case "snmp_interface":
+		conn, blocked := connReady("snmp")
+		if blocked != "" {
+			return MonitorCheckResult{Status: "down", Message: blocked}, true
+		}
+		status, latency, msg := checkSNMPInterface(*conn, monitor.Target, s.IfName)
+		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
 	}
 	return MonitorCheckResult{}, false
 }
@@ -1358,7 +1460,7 @@ func checkDaemonPing(runtime string) (string, int, string) {
 	return "up", latency, binary + " daemon v" + version + " reachable"
 }
 
-func runMonitorCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
+func runMonitorCheck(monitor AssignedMonitor, cfg *Config) (MonitorCheckResult, bool) {
 	if isBlockedTarget(monitor.Target) {
 		return MonitorCheckResult{Status: "down", Latency: 0, Message: "blocked target: link-local/cloud-metadata addresses are not allowed"}, true
 	}
@@ -1464,7 +1566,7 @@ func runMonitorCheck(monitor AssignedMonitor) (MonitorCheckResult, bool) {
 		status, latency, msg := checkSNMP(monitor.Target, monitor.Settings)
 		return MonitorCheckResult{Status: status, Latency: latency, Message: msg}, true
 	case "connection":
-		return runConnectionCheck(monitor)
+		return runConnectionCheck(monitor, cfg)
 	default:
 		return MonitorCheckResult{}, false
 	}
@@ -1485,10 +1587,13 @@ func submitMonitorResult(apiURL, monitorID, token string, result MonitorCheckRes
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("status endpoint returned %d", resp.StatusCode)
+	}
 	return nil
 }
 
-func startMonitorChecker(apiURL, token string) {
+func startMonitorChecker(apiURL, token string, cfg *Config) {
 	lastCheck := make(map[string]time.Time)
 
 	for {
@@ -1509,7 +1614,7 @@ func startMonitorChecker(apiURL, token string) {
 				continue
 			}
 
-			result, supported := runMonitorCheck(m)
+			result, supported := runMonitorCheck(m, cfg)
 			if !supported {
 				fmt.Printf("[agent] skipping monitor %s: unsupported check type %s\n", m.ID, m.Type)
 				lastCheck[m.ID] = time.Now()

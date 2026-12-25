@@ -16,10 +16,11 @@ import (
 )
 
 type CapabilityReport struct {
-	Kind      string          `json:"kind"`
-	Status    string          `json:"status"`
-	Error     string          `json:"error,omitempty"`
-	Inventory json.RawMessage `json:"inventory,omitempty"`
+	Kind         string          `json:"kind"`
+	ConnectionID string          `json:"connection_id,omitempty"`
+	Status       string          `json:"status"`
+	Error        string          `json:"error,omitempty"`
+	Inventory    json.RawMessage `json:"inventory,omitempty"`
 }
 
 var capabilityKinds = []string{"docker", "podman", "docker_swarm", "kubernetes", "kube_deploy"}
@@ -535,10 +536,11 @@ func collectCapabilityInventory(kind string) (json.RawMessage, string) {
 
 func hashCapabilityReports(reports []CapabilityReport) string {
 	type hashable struct {
-		Kind      string          `json:"kind"`
-		Status    string          `json:"status"`
-		Error     string          `json:"error,omitempty"`
-		Inventory json.RawMessage `json:"inventory,omitempty"`
+		Kind         string          `json:"kind"`
+		ConnectionID string          `json:"connection_id,omitempty"`
+		Status       string          `json:"status"`
+		Error        string          `json:"error,omitempty"`
+		Inventory    json.RawMessage `json:"inventory,omitempty"`
 	}
 	rows := make([]hashable, 0, len(reports))
 	for _, r := range reports {
@@ -549,7 +551,7 @@ func hashCapabilityReports(reports []CapabilityReport) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func buildCapabilityReports(avail map[string]bool) []CapabilityReport {
+func buildCapabilityReports(avail map[string]bool, cfg *Config) []CapabilityReport {
 	reports := make([]CapabilityReport, 0, len(capabilityKinds))
 	for _, kind := range capabilityKinds {
 		if !avail[kind] {
@@ -569,10 +571,21 @@ func buildCapabilityReports(avail map[string]bool) []CapabilityReport {
 		}
 		reports = append(reports, report)
 	}
+	if cfg != nil {
+		connectors := connectorSnapshot(cfg)
+		connIDs := make([]string, 0, len(connectors))
+		for connID := range connectors {
+			connIDs = append(connIDs, connID)
+		}
+		sort.Strings(connIDs)
+		for _, connID := range connIDs {
+			reports = append(reports, connectorReport(connID, connectors[connID], cfg))
+		}
+	}
 	return reports
 }
 
-func inventoryReporterTick() {
+func inventoryReporterTick(cfg *Config) {
 	now := time.Now()
 	avail := probeCapabilityAvailability()
 
@@ -594,7 +607,7 @@ func inventoryReporterTick() {
 		return
 	}
 
-	reports := buildCapabilityReports(avail)
+	reports := buildCapabilityReports(avail, cfg)
 
 	hash := hashCapabilityReports(reports)
 	invState.Lock()
@@ -609,18 +622,18 @@ func inventoryReporterTick() {
 	invState.Unlock()
 }
 
-func startInventoryReporter() {
-	inventoryReporterTick()
+func startInventoryReporter(cfg *Config) {
+	inventoryReporterTick(cfg)
 	ticker := time.NewTicker(inventoryProbeInterval)
 	defer ticker.Stop()
 	for range ticker.C {
-		inventoryReporterTick()
+		inventoryReporterTick(cfg)
 	}
 }
 
-func forceInventoryNow() {
+func forceInventoryNow(cfg *Config) {
 	avail := probeCapabilityAvailability()
-	reports := buildCapabilityReports(avail)
+	reports := buildCapabilityReports(avail, cfg)
 	hash := hashCapabilityReports(reports)
 	now := time.Now()
 	invState.Lock()

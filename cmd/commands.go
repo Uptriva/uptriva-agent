@@ -136,7 +136,7 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 		_ = json.Unmarshal([]byte(cmd.Params), &params)
 	}
 
-	if readOnlyMode(cfg) && cmd.Command != "set_feature_flags" && cmd.Command != "collect_diagnostics" && cmd.Command != "container_logs" {
+	if readOnlyMode(cfg) && cmd.Command != "set_feature_flags" && cmd.Command != "collect_diagnostics" && cmd.Command != "container_logs" && cmd.Command != "set_connector_config" {
 		ackAgentCommand(apiURL, token, cmd.ID, "failed", cmd.Command+" is disabled — agent runs in read-only mode (read_only / AGENT_READ_ONLY)")
 		return
 	}
@@ -187,6 +187,8 @@ func executeAgentCommand(apiURL, token string, cmd AgentCommandPoll, cfg *Config
 		result = updatePackages()
 	case "set_feature_flags":
 		result = applyFeatureFlags(cfg, params)
+	case "set_connector_config":
+		result = applyConnectorConfig(cfg, params)
 	default:
 		status = "failed"
 		result = fmt.Sprintf("unknown command: %s", cmd.Command)
